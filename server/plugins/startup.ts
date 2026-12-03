@@ -3,6 +3,9 @@
  */
 export default defineNitroPlugin(async () => {
   try {
+    // 用 ADMIN_PASSWORD 创建/校准 admin 密码（幂等）
+    ensureAdmin()
+
     // 幂等补齐主流设备预设（seed 不依赖 RustFS，放在 bucket 初始化前）
     const seeded = seedDevicePresets()
     if (seeded > 0) console.log(`[startup] 已补齐 ${seeded} 个主流设备预设`)

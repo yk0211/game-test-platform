@@ -1,0 +1,20 @@
+{
+  "palettes": [
+    "soot-pale-lime"
+  ],
+  "types": [
+    "mona"
+  ],
+  "dealt": [
+    "mona",
+    "figtree",
+    "plex"
+  ],
+  "moments": [
+    {
+      "id": "line-carries-colour",
+      "at": "2026-12-03T12:01:45.843Z",
+      "seed": "f302d168"
+    }
+  ]
+}

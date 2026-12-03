@@ -7,6 +7,27 @@ export type GameEngine = 'cocos2' | 'cocos3' | 'other'
 export type RunStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted'
 export type DeviceStatus = 'pending' | 'running' | 'ok' | 'failed'
 
+/** 用户角色：admin 可管理成员与公共配置，member 只读配置、只跑自己的用例 */
+export type UserRole = 'admin' | 'member'
+
+/** 账号（落盘 data/users.json） */
+export interface User {
+  id: string
+  username: string
+  /** scrypt 哈希，格式 `salt:hash`（hex） */
+  passwordHash: string
+  role: UserRole
+  createdAt: number
+}
+
+/** 对外暴露的账号信息（无密码哈希） */
+export interface UserPublic {
+  id: string
+  username: string
+  role: UserRole
+  createdAt: number
+}
+
 /** 游戏配置 */
 export interface Game {
   id: string
@@ -91,6 +112,8 @@ export interface DeviceRun {
 /** 一次运行（落盘到 data/runs/<id>.json） */
 export interface RunRecord {
   id: string
+  /** 归属用户 ID：运行记录按 data/runs/<ownerId>/ 分目录 */
+  ownerId: string
   gameId: string
   caseId: string
   deviceIds: string[]

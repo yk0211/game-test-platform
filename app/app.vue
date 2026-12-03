@@ -1,31 +1,62 @@
 <script setup lang="ts">
-// 运行详情页需要尽量宽的横向空间放大设备墙；其它页面保持 .container 的 1200px 限宽
+// 运行详情页需要更宽的横向空间放大设备墙；其它页面保持 1280px 控制台宽度
 const route = useRoute()
+const isLogin = computed(() => route.path === '/login')
 const isRunDetail = computed(() => /^\/runs\/[^/]+/.test(route.path))
+const navOpen = ref(false)
+
+const user = useAuthUser()
+watch(() => route.fullPath, () => { navOpen.value = false })
+
+async function logout() {
+  await $fetch('/api/auth/logout', { method: 'POST' })
+  user.value = null
+  navOpen.value = false
+  await navigateTo('/login')
+}
 </script>
 
 <template>
   <div>
-    <header class="topbar">
-      <div class="container row" :class="{ wide: isRunDetail }" style="justify-content: space-between">
-        <NuxtLink to="/" class="brand">游戏多设备测试平台 <span class="muted">MVP</span></NuxtLink>
-        <nav class="row">
-          <NuxtLink to="/">首页</NuxtLink>
-          <NuxtLink to="/runs">运行历史</NuxtLink>
+    <header v-if="!isLogin" class="nav nav--centre" :class="{ 'is-open': navOpen }">
+      <div class="wrap nav__bar">
+        <a class="skip-link" href="#top">跳转到内容</a>
+        <NuxtLink to="/" class="nav__logo" @click="navOpen = false">
+          <span class="mark mark--initial" aria-hidden="true">G</span>
+          <span>游戏多设备测试平台</span>
+        </NuxtLink>
+
+        <nav class="nav__links" aria-label="主导航">
+          <NuxtLink to="/" class="nav__link" @click="navOpen = false">发起运行</NuxtLink>
+          <NuxtLink to="/runs" class="nav__link" @click="navOpen = false">运行历史</NuxtLink>
+          <NuxtLink v-if="user?.role === 'admin'" to="/games/manage" class="nav__link" @click="navOpen = false">游戏管理</NuxtLink>
+          <NuxtLink v-if="user?.role === 'admin'" to="/users/manage" class="nav__link" @click="navOpen = false">成员管理</NuxtLink>
         </nav>
+
+        <div class="nav__actions">
+          <span v-if="user" class="nav__user">{{ user.username }}</span>
+          <button v-if="user" class="btn btn--secondary btn--sm" @click="logout">登出</button>
+        </div>
+
+        <button
+          class="nav__toggle"
+          :aria-expanded="navOpen"
+          :aria-label="navOpen ? '关闭菜单' : '打开菜单'"
+          @click="navOpen = !navOpen"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 8h16M4 16h16" />
+          </svg>
+        </button>
       </div>
     </header>
-    <main class="container" :class="{ wide: isRunDetail }">
+
+    <main
+      id="top"
+      class="app-main"
+      :class="isLogin ? undefined : { container: true, wide: isRunDetail }"
+    >
       <NuxtPage />
     </main>
   </div>
 </template>
-
-<style scoped>
-.topbar { background: #fff; border-bottom: 1px solid var(--border); }
-.brand { font-weight: 600; font-size: 16px; color: var(--text); }
-nav a { font-size: 14px; }
-nav a.router-link-active { color: var(--primary); font-weight: 500; }
-/* 运行详情页放宽到 1600px（介于默认 1200px 与全宽之间），设备墙更大但不至于过高 */
-.container.wide { max-width: 1600px; }
-</style>

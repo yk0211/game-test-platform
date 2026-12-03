@@ -32,12 +32,30 @@ export default defineNuxtConfig({
 
   app: {
     head: {
-      title: '游戏多设备测试平台',
-      meta: [{ name: 'viewport', content: 'width=device-width, initial-scale=1' }],
+      title: '游戏多设备测试平台：多设备并行运行与接管',
+      htmlAttrs: {
+        lang: 'zh-CN',
+        'data-type': 'software',
+        'data-radius': 'soft',
+        'data-buttons': 'pill',
+        'data-motion': 'on',
+      },
+      meta: [
+        { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
+        { name: 'description', content: '为游戏测试团队提供的多设备并行运行平台：选择游戏、用例和设备，同时启动最多 10 个独立浏览器窗口，实时查看画面并手动接管。' },
+        { name: 'theme-color', content: '#f4f5f2' },
+      ],
+      link: [
+        // design-taste-frontend 的动效层按 skill 约定作为 public 下的普通样式加载
+        { rel: 'stylesheet', href: '/assets/motion/motion.css' },
+        { rel: 'preconnect', href: 'https://fonts.googleapis.com' },
+        { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: 'anonymous' },
+        { rel: 'stylesheet', href: 'https://fonts.googleapis.com/css2?family=Mona+Sans:wdth,wght@75..125,400..600&family=Geist+Mono:wght@400..500&display=swap' },
+      ],
     },
   },
 
-  css: ['~/assets/main.css'],
+  css: ['~/assets/system.css', '~/assets/main.css'],
 
   typescript: {
     strict: true,

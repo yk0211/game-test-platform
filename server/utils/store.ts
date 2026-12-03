@@ -1,15 +1,16 @@
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { Game, DeviceProfile, TestCase, RunRecord } from '#shared/types'
+import type { Game, DeviceProfile, TestCase, RunRecord, User } from '#shared/types'
 
 /** 数据根目录：容器内由 DATA_DIR 挂载，本地开发回退到项目 data/ */
 function dataDir(): string {
   return process.env.DATA_DIR || join(process.cwd(), 'data')
 }
 
-function runsDir(): string {
-  const d = join(dataDir(), 'runs')
+/** 运行记录按归属用户分目录：data/runs/<ownerId>/<runId>.json；旧平铺记录不再迁移 */
+function runsDir(ownerId: string): string {
+  const d = join(dataDir(), 'runs', ownerId)
   if (!existsSync(d)) mkdirSync(d, { recursive: true })
   return d
 }
@@ -40,6 +41,10 @@ export function writeJSON(name: string, value: unknown): void {
   renameSync(tmp, p)
 }
 
+// ---------- 账号 ----------
+export const getUsers = () => readJSON<User[]>('users.json', [])
+export const saveUsers = (v: User[]) => writeJSON('users.json', v)
+
 // ---------- 配置类 ----------
 export const getGames = () => readJSON<Game[]>('games.json', [])
 export const saveGames = (v: Game[]) => writeJSON('games.json', v)
@@ -61,39 +66,58 @@ const runCache = new Map<string, RunRecord>()
 /** 落盘：把缓存中的对象序列化（调用方修改的是同一引用，故全量写即为最新状态） */
 export function saveRun(run: RunRecord): void {
   runCache.set(run.id, run)
-  writeJSON(join('runs', `${run.id}.json`), run)
+  writeJSON(join('runs', run.ownerId, `${run.id}.json`), run)
 }
 
-export function getRun(id: string): RunRecord | null {
-  const cached = runCache.get(id)
-  if (cached) return cached
-  const p = join(runsDir(), `${id}.json`)
-  if (!existsSync(p)) return null
-  try {
-    const run = JSON.parse(readFileSync(p, 'utf8')) as RunRecord
-    runCache.set(id, run)
-    return run
-  } catch {
-    return null
+/**
+ * 读取运行记录。传入 ownerId 时校验归属，不匹配返回 null（防越权）。
+ * 内部调用（runner / queue）可省略 ownerId。
+ */
+export function getRun(id: string, ownerId?: string): RunRecord | null {
+  let run = runCache.get(id)
+  if (!run) {
+    const p = join(dataDir(), 'runs')
+    // 先按 ownerId 指定目录读；未指定时遍历所有用户目录（仅供内部使用）
+    const dirs = ownerId ? [ownerId] : existsSync(p) ? readdirSync(p) : []
+    for (const dir of dirs) {
+      const fp = join(p, dir, `${id}.json`)
+      if (!existsSync(fp)) continue
+      try {
+        run = JSON.parse(readFileSync(fp, 'utf8')) as RunRecord
+        runCache.set(id, run)
+        break
+      } catch { /* 跳过损坏文件 */ }
+    }
   }
+  if (!run) return null
+  if (ownerId && run.ownerId !== ownerId) return null
+  return run
 }
 
-export function listRuns(): RunRecord[] {
-  const d = runsDir()
-  const ids = readdirSync(d).filter(f => f.endsWith('.json')).map(f => f.replace(/\.json$/, ''))
-  // 补齐缓存中尚无的 id（外部进程写入的运行记录）
-  for (const id of ids) if (!runCache.has(id)) getRun(id)
-  const list = [...new Set([...ids, ...runCache.keys()])]
-    .map(id => getRun(id))
-    .filter((r): r is RunRecord => !!r)
-    .sort((a, b) => b.createdAt - a.createdAt)
-  return list
+/** 列出某用户的运行记录；admin 传 '*' 可列出全部 */
+export function listRuns(ownerId: string): RunRecord[] {
+  const base = join(dataDir(), 'runs')
+  if (!existsSync(base)) return []
+  const dirs = ownerId === '*'
+    ? readdirSync(base).filter(d => statSync(join(base, d)).isDirectory())
+    : [ownerId]
+  const list: RunRecord[] = []
+  for (const dir of dirs) {
+    const d = join(base, dir)
+    if (!existsSync(d)) continue
+    const ids = readdirSync(d).filter(f => f.endsWith('.json')).map(f => f.replace(/\.json$/, ''))
+    for (const id of ids) {
+      const run = getRun(id)
+      if (run && run.ownerId === dir) list.push(run)
+    }
+  }
+  return list.sort((a, b) => b.createdAt - a.createdAt)
 }
 
-/** 供 startup 插件重置残留任务 */
+/** 供 startup 插件重置残留任务：遍历所有用户目录 */
 export function markAllInterrupted(): number {
   let n = 0
-  for (const run of listRuns()) {
+  for (const run of listRuns('*')) {
     if (run.status === 'queued' || run.status === 'running') {
       run.status = 'interrupted'
       run.error = '服务重启，运行被中断'

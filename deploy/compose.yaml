@@ -22,6 +22,10 @@ services:
       # .dockerignore 排除了 .env，构建阶段 process.env.XXX 为空会被固化进 .output，
       # 必须在这里用 NUXT_ 前缀显式覆盖，否则 token 为空串 → CDP 连接 403。
       NUXT_DATA_DIR: /app/data
+      # admin 密码由 ADMIN_PASSWORD 唯一维护：首次创建、后续启动校准（禁止弱口令兜底）
+      NUXT_ADMIN_PASSWORD: ${ADMIN_PASSWORD:-ca-3oS2nU=FpFrcxkec+_oQi}
+      # 会话 Cookie 签名密钥，生产务必改成随机长串
+      NUXT_SESSION_SECRET: ${SESSION_SECRET:-change-me-to-a-random-secret}
       # 录屏开关：默认关闭，只保留设备墙实时画面；需要 mp4 归档时设为 true
       NUXT_RECORDING_ENABLED: ${NUXT_RECORDING_ENABLED:-false}
       NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000

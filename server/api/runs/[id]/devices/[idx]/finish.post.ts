@@ -5,13 +5,21 @@
  * 信号就发不出去，runner 会永远卡在 DSL 的 manual 步骤（run 一直 running）。
  * HTTP 与 runner 在同一 Nitro 进程，publishFinish 直接 emit 到全局 bus，可靠送达。
  */
+import { requireUser } from '../../../../../utils/auth'
+import { getRun } from '../../../../../utils/store'
+
 export default defineEventHandler((event) => {
+  const user = requireUser(event)
   const id = getRouterParam(event, 'id')
   const idxRaw = getRouterParam(event, 'idx')
   const idx = Number(idxRaw)
 
   if (!id || !Number.isInteger(idx) || idx < 0) {
     throw createError({ statusCode: 400, statusMessage: '参数错误：需要合法的 runId 与 deviceIdx' })
+  }
+  const run = getRun(id, user.role === 'admin' ? undefined : user.id)
+  if (!run || !run.devices[idx]) {
+    throw createError({ statusCode: 404, statusMessage: '运行或设备不存在' })
   }
 
   publishFinish(id, idx)

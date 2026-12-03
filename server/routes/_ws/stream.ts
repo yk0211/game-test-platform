@@ -1,5 +1,20 @@
-import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus } from '#shared/types'
+import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPublic } from '#shared/types'
 import { publishFinish } from '../../utils/finish-signal'
+import { userFromCookieHeader } from '../../utils/auth'
+import { getRun } from '../../utils/store'
+
+/** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
+function userOf(peer: any): UserPublic | null {
+  return peer.__user || null
+}
+
+/** 校验该用户是否有权访问这个 run：成员只能碰自己的，admin 全部放行 */
+function canAccess(peer: any, runId: string): boolean {
+  const user = userOf(peer)
+  if (!user) return false
+  const run = getRun(runId, user.role === 'admin' ? undefined : user.id)
+  return !!run
+}
 
 /**
  * crossws WebSocket：
@@ -38,6 +53,16 @@ function on(peer: any, topic: string, handler: (...args: any[]) => void) {
 
 export default defineWebSocketHandler({
   open(peer) {
+    // WS upgrade 不走 Nitro 中间件，这里从请求头 Cookie 独立验用户
+    const headers = (peer as any).request?.headers || {}
+    const cookie = headers.cookie || headers.get?.('cookie')
+    const user = userFromCookieHeader(cookie)
+    if (!user) {
+      peer.send(JSON.stringify({ type: 'error', message: '未登录' }))
+      peer.close(1008, 'unauthorized')
+      return
+    }
+    ;(peer as any).__user = user
     peer.send(JSON.stringify({ type: 'hello' }))
   },
 
@@ -49,7 +74,16 @@ export default defineWebSocketHandler({
       return
     }
 
+    if (!userOf(peer)) {
+      peer.send(JSON.stringify({ type: 'error', message: '未登录' }))
+      return
+    }
+
     if (msg.type === 'subscribe') {
+      if (!canAccess(peer, msg.runId)) {
+        peer.send(JSON.stringify({ type: 'error', message: '无权访问该运行' }))
+        return
+      }
       clearSubs(peer)
       // 1. 帧：二进制直发
       on(peer, frameTopic(msg.runId, msg.deviceIdx), (frame: Buffer) => peer.send(frame))
@@ -76,10 +110,12 @@ export default defineWebSocketHandler({
     }
 
     if (msg.type === 'takeover') {
+      if (!canAccess(peer, msg.runId)) return
       bus.emit(takeoverTopic(msg.runId, msg.deviceIdx), msg)
     }
 
     if (msg.type === 'finish') {
+      if (!canAccess(peer, msg.runId)) return
       publishFinish(msg.runId, msg.deviceIdx)
     }
   },

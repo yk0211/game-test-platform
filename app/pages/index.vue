@@ -20,6 +20,9 @@ const toast = ref('')
 
 const totalInstances = computed(() => selectedDeviceIds.value.length * instances.value)
 const overLimit = computed(() => totalInstances.value > 10)
+const selectedGameName = computed(() => games.value?.find(g => g.id === selectedGameId.value)?.name || '未选择')
+const selectedCaseName = computed(() => casesForGame.value.find(c => c.id === selectedCaseId.value)?.name || '未选择')
+const previewWindows = computed(() => Array.from({ length: Math.min(Math.max(totalInstances.value, 0), 10) }, (_, i) => i))
 
 // 设备搜索 + 下拉多选
 const deviceQuery = ref('')
@@ -172,129 +175,157 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
 
 <template>
   <div>
-    <h1>发起一次运行</h1>
-    <p class="muted">选择游戏、用例和设备，每台可开多个独立窗口（总窗口数上限 10），同时执行同一脚本用例。</p>
-    <p v-if="toast" class="muted" style="color:var(--fail)">{{ toast }}</p>
-
-    <div class="card">
-      <h2>1. 选择游戏</h2>
-      <div class="row">
-        <select v-model="selectedGameId" style="flex:1">
-          <option v-for="g in games" :key="g.id" :value="g.id">{{ g.name }} ({{ g.engine }})</option>
-        </select>
-        <button class="ghost" @click="navigateTo('/games/manage')">管理游戏</button>
-        <button class="ghost" @click="navigateTo(`/games/${selectedGameId}`)" :disabled="!selectedGameId">用例</button>
-      </div>
-      <p v-if="!games?.length" class="muted" style="margin-top:8px">暂无游戏，请点「管理游戏」添加。</p>
-    </div>
-
-    <div class="card">
-      <h2>2. 选择用例</h2>
-      <div class="row">
-        <select v-model="selectedCaseId" style="flex:1" :disabled="!selectedGameId">
-          <option v-for="c in casesForGame" :key="c.id" :value="c.id">{{ c.name }}</option>
-        </select>
-        <button class="ghost" @click="addCase" :disabled="!selectedGameId">新建</button>
-        <button class="ghost" @click="selectedCaseId && deleteCase(selectedCaseId)" :disabled="!selectedCaseId">删除</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>3. 选择设备（{{ selectedDeviceIds.length }}/10）</h2>
-      <div ref="deviceBox" class="device-picker">
-        <div class="row" style="gap:8px">
-          <div class="device-input" @click="focusDeviceInput">
-            <span v-for="d in selectedDevices" :key="d.id" class="device-tag">
-              {{ d.name }}
-              <button type="button" class="tag-x" @click.stop="toggleDevice(d.id)" aria-label="移除设备">×</button>
-            </span>
-            <input
-              ref="deviceInput"
-              v-model="deviceQuery"
-              @focus="deviceDropdownOpen = true"
-              @keydown.backspace="onDeviceBackspace"
-              class="device-search"
-              :placeholder="selectedDevices.length ? '继续搜索设备…' : '搜索设备型号，如 iPhone 15 / iPad / Pixel'"
-            />
-          </div>
-          <button class="ghost" @click="clearSelectedDevices" :disabled="!selectedDeviceIds.length">清空</button>
-        </div>
-
-        <div v-if="deviceDropdownOpen" class="device-menu">
-          <div v-if="!deviceGroups.length" class="device-empty">无匹配设备</div>
-          <div v-for="grp in deviceGroups" :key="grp.key" class="device-group">
-            <div class="device-group-title">{{ grp.label }}</div>
-            <button
-              v-for="d in grp.items"
-              :key="d.id"
-              type="button"
-              class="device-option"
-              :class="{ active: selectedDeviceIds.includes(d.id) }"
-              @click="toggleDevice(d.id)"
-            >
-              <span class="opt-check">{{ selectedDeviceIds.includes(d.id) ? '✓' : '' }}</span>
-              <span class="opt-name">{{ d.name }}</span>
-              <span class="opt-size">{{ d.descriptor.viewport.width }}×{{ d.descriptor.viewport.height }}</span>
-            </button>
+    <section class="hero" data-enter>
+      <div class="grid">
+        <div class="hero-text">
+          <div class="page-kicker">多设备并行测试</div>
+          <h1>一次配置，10 台设备同时跑</h1>
+          <p class="lead">选择游戏、用例和设备，启动相互独立的浏览器窗口。画面实时回传，随时点击接管。</p>
+          <div class="row">
+            <a href="#config" class="btn btn--secondary">配置运行</a>
+            <NuxtLink to="/runs" class="btn btn--secondary">查看运行历史</NuxtLink>
           </div>
         </div>
+
+      </div>
+    </section>
+
+    <section id="config" class="stack">
+      <div class="section-head">
+        <h2>运行配置</h2>
+        <span class="muted">总窗口上限 10</span>
       </div>
 
-      <p class="muted" style="margin-top:8px">在输入框中搜索并选择设备，已选设备会显示在输入框内（支持手机 / 平板）。</p>
+      <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
 
-      <div class="row" style="gap:8px; align-items:center; margin-top:12px">
-        <label for="inst">每设备窗口数</label>
-        <input id="inst" v-model.number="instances" type="number" min="1" max="10" style="width:76px" />
-        <span class="muted" :style="overLimit ? 'color:var(--fail)' : ''">
-          {{ selectedDeviceIds.length }} 台 × {{ instances }} 窗口 = {{ totalInstances }} 个独立窗口（上限 10）
-        </span>
+      <div class="step-grid">
+        <div class="card card--rail">
+          <div class="card__head"><h2>1 · 游戏</h2></div>
+          <div class="field">
+            <label for="game-select">游戏与引擎</label>
+            <select id="game-select" v-model="selectedGameId">
+              <option v-for="g in games" :key="g.id" :value="g.id">{{ g.name }} ({{ g.engine }})</option>
+            </select>
+          </div>
+          <div class="row" style="margin-top:16px">
+            <NuxtLink to="/games/manage" class="btn btn--secondary btn--sm">管理游戏</NuxtLink>
+            <NuxtLink :to="`/games/${selectedGameId}`" class="btn btn--secondary btn--sm" :class="{ disabled: !selectedGameId }">编辑用例</NuxtLink>
+          </div>
+          <p v-if="!games?.length" class="hint" style="margin-top:12px">暂无游戏，请先添加。</p>
+        </div>
+
+        <div class="card card--rail">
+          <div class="card__head"><h2>2 · 用例</h2></div>
+          <div class="field">
+            <label for="case-select">YAML 用例</label>
+            <select id="case-select" v-model="selectedCaseId" :disabled="!selectedGameId">
+              <option v-for="c in casesForGame" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
+          </div>
+          <div class="row" style="margin-top:16px">
+            <button class="btn btn--secondary btn--sm" :disabled="!selectedGameId" @click="addCase">新建用例</button>
+            <button class="btn btn--secondary btn--sm" :disabled="!selectedCaseId" @click="selectedCaseId && deleteCase(selectedCaseId)">删除用例</button>
+          </div>
+        </div>
+
+        <div class="card card--rail" :class="{ 'card--raised': deviceDropdownOpen }">
+          <div class="card__head">
+            <h2>3 · 设备</h2>
+            <button class="btn btn--secondary btn--sm" :disabled="!selectedDeviceIds.length" @click="clearSelectedDevices">清空</button>
+          </div>
+          <div ref="deviceBox" class="device-picker">
+            <label for="device-search" class="picker-label">搜索设备型号</label>
+            <div class="device-input" @click="focusDeviceInput">
+              <span v-for="d in selectedDevices" :key="d.id" class="device-tag">
+                {{ d.name }}
+                <button type="button" class="tag-x" @click.stop="toggleDevice(d.id)" aria-label="移除设备">×</button>
+              </span>
+              <input
+                id="device-search"
+                ref="deviceInput"
+                v-model="deviceQuery"
+                class="device-search"
+                :placeholder="selectedDevices.length ? '继续搜索设备…' : '搜索型号，如 iPhone 15 / iPad / Pixel'"
+                autocomplete="off"
+                @focus="deviceDropdownOpen = true"
+                @keydown.backspace="onDeviceBackspace"
+              />
+            </div>
+            <div v-if="deviceDropdownOpen" class="device-menu">
+              <div v-if="!deviceGroups.length" class="device-empty">无匹配设备</div>
+              <div v-for="grp in deviceGroups" :key="grp.key" class="device-group">
+                <div class="device-group-title">{{ grp.label }}</div>
+                <button
+                  v-for="d in grp.items"
+                  :key="d.id"
+                  type="button"
+                  class="device-option"
+                  :class="{ active: selectedDeviceIds.includes(d.id) }"
+                  @click="toggleDevice(d.id)"
+                >
+                  <span class="opt-check">{{ selectedDeviceIds.includes(d.id) ? '✓' : '' }}</span>
+                  <span class="opt-name">{{ d.name }}</span>
+                  <span class="opt-size">{{ d.descriptor.viewport.width }}×{{ d.descriptor.viewport.height }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <p class="hint" style="margin-top:12px">已选 {{ selectedDeviceIds.length }} / 10 台，支持手机与平板。</p>
+        </div>
       </div>
-      <p class="muted" style="margin-top:6px">每个窗口都是独立的浏览器会话（独立进程 / Cookie / 存储），互不干扰。</p>
-    </div>
 
-    <button :disabled="submitting" @click="startRun" style="width:100%">
-      {{ submitting ? '提交中…' : '启动运行' }}
-    </button>
+      <div class="card card--rail">
+        <div class="card__head">
+          <h2>独立窗口</h2>
+          <span class="muted mono">{{ selectedDeviceIds.length }} × {{ instances }} = {{ totalInstances }}</span>
+        </div>
+        <div class="row">
+          <label for="inst">每设备窗口数</label>
+          <input id="inst" v-model.number="instances" type="number" min="1" max="10" style="max-width:100px" />
+          <span class="hint" :style="overLimit ? 'color:var(--danger)' : ''">
+            每个窗口都是独立浏览器会话（独立进程 / Cookie / 存储），互不干扰。
+          </span>
+        </div>
+        <div class="card__foot">
+          <button class="btn btn--primary btn--block" :disabled="submitting" @click="startRun">
+            {{ submitting ? '提交中…' : '启动运行' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <h2>配置预览</h2>
+        <span class="muted mono">run.config / preview</span>
+      </div>
+      <!-- 实时反映当前选择的运行预览：放在页面底部，不把首屏配置往下推 -->
+      <div class="preview" role="img" aria-label="当前运行的配置预览">
+        <div class="preview__bar">
+          <span class="dot live" />
+          <span class="dot" />
+          <span class="dot" />
+          <span class="preview__title">run.config / preview</span>
+        </div>
+        <div class="preview__body">
+          <div class="preview__row"><span>游戏</span><span>{{ selectedGameName }}</span></div>
+          <div class="preview__row"><span>用例</span><span>{{ selectedCaseName }}</span></div>
+          <div class="preview__row"><span>窗口</span><span>{{ totalInstances }} / 10</span></div>
+          <div>
+            <div class="preview__row"><span>设备</span><span>{{ selectedDeviceIds.length }} 台</span></div>
+            <div class="preview__chips" style="margin-top:12px">
+              <span v-for="d in selectedDevices" :key="d.id" class="device-tag">{{ d.name }}</span>
+              <span v-if="!selectedDevices.length" class="muted">尚未选择设备</span>
+            </div>
+          </div>
+          <div class="preview__grid">
+            <div v-for="i in previewWindows" :key="i" class="preview__win" :class="{ live: i < totalInstances }">
+              #{{ i }}
+            </div>
+            <div v-if="!previewWindows.length" class="muted" style="grid-column:1/-1;text-align:center;padding:28px 0">
+              选择设备后显示独立窗口
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
-
-<style scoped>
-.device-picker { position: relative; }
-.device-input {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
-  flex: 1; min-height: 38px; padding: 5px 8px;
-  background: #fff; border: 1px solid var(--border); border-radius: 6px;
-  cursor: text;
-}
-.device-input:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px rgba(37,99,235,.12); }
-.device-search {
-  flex: 1 1 180px; min-width: 120px; width: auto;
-  border: none; padding: 2px 4px; background: transparent; outline: none;
-}
-.device-tag {
-  display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
-  background: #eef2ff; color: var(--primary); border-radius: 999px;
-  padding: 3px 8px; font-size: 13px;
-}
-.tag-x { background: transparent; color: var(--primary); border: none; padding: 0 1px; font-size: 15px; line-height: 1; }
-.device-menu {
-  position: absolute; z-index: 20; top: calc(100% + 4px); left: 0; right: 0;
-  max-height: 320px; overflow-y: auto;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0,0,0,.12); padding: 6px;
-}
-.device-group-title {
-  font-size: 12px; color: var(--muted); padding: 6px 8px 4px; font-weight: 600;
-}
-.device-option {
-  display: flex; align-items: center; gap: 10px; width: 100%;
-  background: transparent; color: var(--text); border: none; border-radius: 6px;
-  padding: 7px 8px; text-align: left; font-size: 14px;
-}
-.device-option:hover { background: #f3f4f6; }
-.device-option.active { background: #eef2ff; }
-.opt-check { width: 16px; color: var(--primary); font-weight: 700; }
-.opt-name { flex: 1; }
-.opt-size { color: var(--muted); font-size: 12px; }
-.device-empty { padding: 12px; color: var(--muted); font-size: 13px; }
-</style>

@@ -1,5 +1,6 @@
 import { parse as parseYaml } from 'yaml'
 import type { TestCase } from '#shared/types'
+import { requireAdmin } from '../../utils/auth'
 
 const DEFAULT_YAML = `name: 冒烟用例
 timeout: 240s
@@ -18,6 +19,7 @@ steps:
 `
 
 export default defineEventHandler(async (event) => {
+  requireAdmin(event)
   const body = await readBody<Partial<TestCase>>(event)
   if (!body.gameId || !body.name) throw createError({ statusCode: 400, statusMessage: 'gameId 和 name 必填' })
 

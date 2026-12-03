@@ -2,7 +2,10 @@ import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 
 /** 删除游戏，并级联删除其用例与运行记录（getGames 等由 Nitro 自动导入） */
+import { requireAdmin } from '../../utils/auth'
+
 export default defineEventHandler(async (event) => {
+  requireAdmin(event)
   const id = getRouterParam(event, 'id')
   if (!id) throw createError({ statusCode: 400, statusMessage: '缺少游戏 id' })
 

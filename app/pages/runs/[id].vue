@@ -34,23 +34,27 @@ onUnmounted(() => clearInterval(timer))
 
 <template>
   <div v-if="run">
-    <div class="row" style="justify-content: space-between">
+    <div class="page-head">
       <div>
-        <h1>运行详情</h1>
-        <p class="muted">{{ run.id }} · <span class="badge" :class="run.status">{{ run.status }}</span></p>
+        <div class="page-kicker">运行详情</div>
+        <h1>设备墙</h1>
+        <p class="mono">{{ run.id }} · <span class="badge" :class="run.status">{{ run.status }}</span> · {{ run.devices.length }} 个窗口</p>
       </div>
       <div class="row">
-        <button class="ghost" :class="{ active: tab === 'wall' }" @click="tab = 'wall'">设备墙</button>
-        <button class="ghost" :class="{ active: tab === 'report' }" @click="tab = 'report'">报告</button>
+        <div class="tabs" role="tablist" aria-label="运行视图">
+          <button class="tab" role="tab" :aria-selected="tab === 'wall'" @click="tab = 'wall'">设备墙</button>
+          <button class="tab" role="tab" :aria-selected="tab === 'report'" @click="tab = 'report'">报告</button>
+        </div>
         <button
           v-if="run.status === 'running'"
-          class="finish-all"
+          class="btn btn--danger"
           :disabled="finishingAll"
           @click="finishAll"
         >{{ finishingAll ? '结束中…' : '结束全部窗口' }}</button>
       </div>
     </div>
-    <p v-if="toast" class="muted" style="color:var(--fail)">{{ toast }}</p>
+
+    <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
 
     <!-- 用 v-show 而非 v-if：切换 tab 时保持设备墙挂载，WS 订阅与 canvas 最后一帧不丢失，
          避免切回后因实时帧流不重放历史帧而黑屏 -->
@@ -62,11 +66,6 @@ onUnmounted(() => clearInterval(timer))
     />
     <RunReport v-if="tab === 'report'" :run="run" />
 
-    <div style="margin-top:16px"><NuxtLink to="/runs">← 运行历史</NuxtLink></div>
+    <div style="margin-top:24px"><NuxtLink to="/runs" class="btn btn--secondary btn--sm">← 运行历史</NuxtLink></div>
   </div>
 </template>
-
-<style scoped>
-button.active { background: var(--primary); color: #fff; }
-button.finish-all { background: var(--fail, #dc2626); color: #fff; }
-</style>

@@ -1,6 +1,8 @@
 import type { Game } from '#shared/types'
+import { requireAdmin } from '../../utils/auth'
 
 export default defineEventHandler(async (event) => {
+  requireAdmin(event)
   const id = getRouterParam(event, 'id')
   if (!id) throw createError({ statusCode: 400, statusMessage: '缺少 id' })
   const body = await readBody<Partial<Game>>(event)

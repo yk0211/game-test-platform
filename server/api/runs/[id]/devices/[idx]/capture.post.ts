@@ -5,7 +5,10 @@
  * 与 DSL 自动截图/自动录屏解耦：用户点哪一路就存哪一路，运行中和结束后都可用。
  * query.kind = screenshot | video
  */
+import { requireUser } from '../../../../../utils/auth'
+
 export default defineEventHandler(async (event) => {
+  const user = requireUser(event)
   const id = getRouterParam(event, 'id')
   const idxRaw = getRouterParam(event, 'idx')
   const kind = getQuery(event).kind as 'screenshot' | 'video'
@@ -15,7 +18,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: '参数错误：需要 kind=screenshot|video' })
   }
 
-  const run = getRun(id)
+  const run = getRun(id, user.role === 'admin' ? undefined : user.id)
   const dr = run?.devices[idx]
   if (!run || !dr) throw createError({ statusCode: 404, statusMessage: '运行或设备不存在' })
 

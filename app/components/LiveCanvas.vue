@@ -200,60 +200,40 @@ async function finishTest() {
 
 <template>
   <div class="tile">
-    <div class="head row" style="justify-content: space-between">
-      <strong>#{{ deviceIdx }} {{ name }}</strong>
+    <div class="tile__head">
+      <span class="tile__name"><span class="tile__index">#{{ deviceIdx }}</span>{{ name }}</span>
       <span class="badge" :class="status">{{ status }}</span>
     </div>
-    <div class="meta row" style="justify-content: space-between">
+    <div class="tile__meta">
       <span>{{ sizeLabel }}</span>
       <span v-if="actualViewport" :class="{ mismatch }">
         实测 {{ actualViewport.width }}×{{ actualViewport.height }}@{{ actualViewport.dpr }}x
       </span>
     </div>
-    <div class="stage">
-      <div class="screen">
+    <div class="tile__stage">
+      <div class="tile__screen">
         <canvas
           ref="canvas" :style="canvasStyle" :class="{ clickable: active }"
           @pointerdown="onPointerDown" @pointerup="onPointerUp" @pointercancel="onPointerCancel"
         />
       </div>
-      <div v-if="!connected" class="muted overlay">连接中…</div>
+      <div v-if="!connected" class="overlay">连接中…</div>
       <div v-if="recording" class="rec-badge">● 录制中</div>
     </div>
-    <div class="row" style="margin-top: 8px">
-      <input v-model="keyInput" placeholder="按键或文本，如 Enter / hello" style="flex:1; min-width:0" :disabled="!active" @keyup.enter="sendKey" />
-      <button class="ghost" :disabled="!active" @click="sendKey">发送</button>
+    <div class="tile__controls">
+      <input v-model="keyInput" class="grow" placeholder="按键或文本，如 Enter / hello" :disabled="!active" @keyup.enter="sendKey" />
+      <button class="btn btn--secondary btn--sm" :disabled="!active" @click="sendKey">发送</button>
     </div>
-    <div class="row" style="margin-top: 8px">
-      <button class="ghost" :disabled="busy" @click="captureScreenshot">截图</button>
+    <div class="tile__controls">
+      <button class="btn btn--secondary btn--sm" :disabled="busy" @click="captureScreenshot">截图</button>
       <button
-        :class="recording ? '' : 'ghost'"
+        class="btn btn--sm"
+        :class="recording ? 'btn--primary' : 'btn--secondary'"
         :disabled="busy"
         @click="toggleRecording"
       >{{ recording ? '停止录屏' : '录屏' }}</button>
-      <button v-if="active" class="finish-btn" @click="finishTest">结束测试</button>
+      <button v-if="active" class="btn btn--danger btn--sm" @click="finishTest">结束测试</button>
     </div>
-    <div v-if="toast" class="muted tip">{{ toast }}</div>
+    <div v-if="toast" class="tile__tip">{{ toast }}</div>
   </div>
 </template>
-
-<style scoped>
-.tile { border: 1px solid var(--border); border-radius: 8px; padding: 12px; background: #fff; }
-.head strong { font-size: 14px; }
-.meta { font-size: 12px; margin-top: 4px; color: var(--muted, #6b7280); }
-.meta .mismatch { color: #d97706; font-weight: 600; }
-.stage { position: relative; background: #0b0d12; border-radius: 6px; overflow: auto; margin-top: 8px; min-height: 120px; display: flex; justify-content: center; }
-/* 必须铺满 stage：inline-block 会 shrink-to-fit 到帧的固有宽度，导致画面成窄条、左右露黑边 */
-.screen { position: relative; display: block; width: 100%; line-height: 0; }
-/* touch-action:none 必须：否则触屏/触摸板按住拖动会被浏览器当成页面滚动，
-   触发 pointercancel 清空手势，导致滑动发不出去 */
-canvas { display: block; cursor: default; max-width: none; touch-action: none; user-select: none; -webkit-user-select: none; }
-canvas.clickable { cursor: pointer; }
-canvas.clickable:active { cursor: grabbing; }
-/* 遮罩只显示文字，不能拦截 canvas 的点击（否则运行中点画面没反应） */
-.overlay { position: absolute; inset: 0; display: grid; place-items: center; color: #9aa0aa; pointer-events: none; }
-.rec-badge { position: absolute; top: 8px; right: 8px; background: rgba(220,38,38,.9); color: #fff; font-size: 12px; padding: 2px 8px; border-radius: 999px; pointer-events: none; }
-.tip { margin-top: 6px; font-size: 12px; }
-.finish-btn { background: #dc2626; color: #fff; border-color: #dc2626; }
-.finish-btn:hover { background: #b91c1c; }
-</style>

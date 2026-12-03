@@ -19,7 +19,7 @@ function resolveInstances(raw: number | undefined): number {
 }
 
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
-export function submitRun(input: CreateRunInput): RunRecord {
+export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   const devices = getDevices()
   const selected = input.deviceIds
     .map(id => devices.find(d => d.id === id))
@@ -38,6 +38,7 @@ export function submitRun(input: CreateRunInput): RunRecord {
 
   const run: RunRecord = {
     id: newId('run'),
+    ownerId,
     gameId: input.gameId,
     caseId: input.caseId,
     deviceIds: input.deviceIds,

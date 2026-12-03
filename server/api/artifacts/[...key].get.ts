@@ -5,14 +5,22 @@
  * 当浏览器与运行机器不在同一台、无法解析 rustfs 主机名时会加载失败。
  * 改为 web 进程代理：浏览器只访问 web 的 :3000，RustFS 内网地址仅服务端可见。
  */
+import { requireUser } from '../../utils/auth'
+import { getRun } from '../../utils/store'
+
 export default defineEventHandler(async (event) => {
+  const user = requireUser(event)
   const key = getRouterParam(event, 'key')
   if (!key) throw createError({ statusCode: 400, statusMessage: '缺少 key' })
 
-  // 只允许 runs/ 前缀（本平台产物）
-  if (!key.startsWith('runs/')) {
+  // 只允许 runs/<runId>/... 前缀（本平台产物）
+  const parts = key.split('/')
+  if (parts[0] !== 'runs' || !parts[1]) {
     throw createError({ statusCode: 403, statusMessage: '禁止访问该路径' })
   }
+  // 校验 runId 归属：成员只能读自己的产物，admin 可读全部
+  const run = getRun(parts[1], user.role === 'admin' ? undefined : user.id)
+  if (!run) throw createError({ statusCode: 403, statusMessage: '禁止访问该产物' })
 
   try {
     const body = await getObjectBody(key)

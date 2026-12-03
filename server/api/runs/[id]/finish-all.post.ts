@@ -7,13 +7,15 @@
  */
 import { getRun } from '../../../utils/store'
 import { publishFinish } from '../../../utils/finish-signal'
+import { requireUser } from '../../../utils/auth'
 
 export default defineEventHandler((event) => {
+  const user = requireUser(event)
   const id = getRouterParam(event, 'id')
   if (!id) {
     throw createError({ statusCode: 400, statusMessage: '缺少运行 ID' })
   }
-  const run = getRun(id)
+  const run = getRun(id, user.role === 'admin' ? undefined : user.id)
   if (!run) {
     throw createError({ statusCode: 404, statusMessage: '运行不存在' })
   }

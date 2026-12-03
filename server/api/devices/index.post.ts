@@ -1,6 +1,8 @@
 import type { DeviceProfile } from '#shared/types'
+import { requireAdmin } from '../../utils/auth'
 
 export default defineEventHandler(async (event) => {
+  requireAdmin(event)
   const body = await readBody<Partial<DeviceProfile>>(event)
   const device: DeviceProfile = {
     id: newId('dev'),

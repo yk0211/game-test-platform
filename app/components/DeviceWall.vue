@@ -12,7 +12,7 @@ const props = defineProps<{
 
 <template>
   <div>
-    <div class="wall">
+    <div v-if="devices.length" class="wall">
       <LiveCanvas
         v-for="(d, i) in devices"
         :key="`${runId}-${i}`"
@@ -26,11 +26,6 @@ const props = defineProps<{
         :active="active"
       />
     </div>
+    <div v-else class="card empty">该运行没有设备窗口。</div>
   </div>
 </template>
-
-<style scoped>
-/* 固定 4 列：一行最多 4 台，超过自动换行；窄屏退回 2 列 */
-.wall { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
-@media (max-width: 900px) { .wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-</style>

@@ -46,76 +46,75 @@ async function deleteGame(g: Game) {
 
 <template>
   <div>
-    <h1>游戏管理</h1>
-    <p class="muted">添加新游戏，或删除已有游戏及其用例、运行记录。</p>
-    <p v-if="toast" class="muted" style="color:var(--fail)">{{ toast }}</p>
+    <div class="page-head">
+      <div>
+        <div class="page-kicker">共享配置</div>
+        <h1>游戏管理</h1>
+        <p>添加游戏与引擎配置；删除会同时移除该游戏的用例和运行记录。</p>
+      </div>
+      <NuxtLink to="/" class="btn btn--secondary btn--sm">返回发起运行</NuxtLink>
+    </div>
 
-    <div class="card">
-      <h2>新增游戏</h2>
+    <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
+
+    <div class="card card--rail">
+      <div class="card__head"><h2>新增游戏</h2></div>
       <div class="form-grid">
-        <div>
-          <label>名称</label>
-          <input v-model="newGame.name" placeholder="如 我的休闲游戏" />
+        <div class="field">
+          <label for="g-name">名称</label>
+          <input id="g-name" v-model="newGame.name" placeholder="如 我的休闲游戏" />
         </div>
-        <div>
-          <label>URL</label>
-          <input v-model="newGame.url" placeholder="https://..." />
+        <div class="field">
+          <label for="g-url">URL</label>
+          <input id="g-url" v-model="newGame.url" placeholder="https://..." />
         </div>
-        <div>
-          <label>引擎</label>
-          <select v-model="newGame.engine">
+        <div class="field">
+          <label for="g-engine">引擎</label>
+          <select id="g-engine" v-model="newGame.engine">
             <option value="cocos3">Cocos 3.x</option>
             <option value="cocos2">Cocos 2.x</option>
             <option value="other">其他（H5 / Next.js / 普通网页）</option>
           </select>
         </div>
-        <div>
-          <label>就绪条件（可选，JS 表达式）</label>
-          <input v-model="newGame.readyCondition" placeholder='如 document.querySelector(".lobby") !== null' />
+        <div class="field">
+          <label for="g-ready">就绪条件（可选，JS 表达式）</label>
+          <input id="g-ready" v-model="newGame.readyCondition" placeholder='如 document.querySelector(".lobby") !== null' />
         </div>
       </div>
-      <p class="muted" style="font-size:12px;margin-top:4px">
-        引擎务必按实际选择：Cocos 引擎用 __GAME_TEST__.ready()，"其他"用 DOM 就绪检测；填了就绪表达式则优先用它。
+      <p class="hint" style="margin-top:12px">
+        Cocos 引擎用 __GAME_TEST__.ready()，其他引擎用 DOM 就绪检测；填了就绪表达式则优先使用它。
       </p>
-      <button style="margin-top:12px" :disabled="adding" @click="addGame">{{ adding ? '添加中…' : '添加游戏' }}</button>
+      <div class="card__foot">
+        <button class="btn btn--primary" :disabled="adding" @click="addGame">{{ adding ? '添加中…' : '添加游戏' }}</button>
+      </div>
     </div>
 
     <div class="card">
-      <h2>游戏列表（{{ games?.length || 0 }}）</h2>
-      <table>
-        <thead>
-          <tr><th>名称</th><th>引擎</th><th>用例数</th><th>URL</th><th>操作</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="g in games" :key="g.id">
-            <td><strong>{{ g.name }}</strong></td>
-            <td><span class="badge">{{ g.engine }}</span></td>
-            <td>{{ caseCount(g.id) }}</td>
-            <td class="muted url-cell">{{ g.url }}</td>
-            <td>
-              <div class="row" style="gap:6px">
-                <NuxtLink class="ghost link-btn" :to="`/games/${g.id}`">用例</NuxtLink>
-                <button class="ghost danger" :disabled="deletingId === g.id" @click="deleteGame(g)">
-                  {{ deletingId === g.id ? '删除中…' : '删除' }}
-                </button>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!games?.length">
-            <td colspan="5" class="muted">暂无游戏，请在上方添加。</td>
-          </tr>
-        </tbody>
-      </table>
+      <div class="card__head"><h2>游戏列表</h2><span class="muted mono">{{ games?.length || 0 }}</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>名称</th><th>引擎</th><th>用例</th><th>URL</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="g in games" :key="g.id">
+              <td><strong>{{ g.name }}</strong></td>
+              <td><span class="badge">{{ g.engine }}</span></td>
+              <td class="num">{{ caseCount(g.id) }}</td>
+              <td class="muted url-cell">{{ g.url }}</td>
+              <td>
+                <div class="row" style="gap:8px">
+                  <NuxtLink class="link-btn" :to="`/games/${g.id}`">用例</NuxtLink>
+                  <button class="btn btn--secondary btn--sm" :disabled="deletingId === g.id" @click="deleteGame(g)">
+                    {{ deletingId === g.id ? '删除中…' : '删除' }}
+                  </button>
+                </div>
+              </td>
+            </tr>
+            <tr v-if="!games?.length"><td colspan="5" class="empty">暂无游戏，请在上方添加。</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
-
-    <NuxtLink to="/">← 返回发起运行</NuxtLink>
   </div>
 </template>
-
-<style scoped>
-.form-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-@media (max-width: 900px) { .form-grid { grid-template-columns: 1fr; } }
-.url-cell { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.link-btn { display: inline-block; }
-button.danger { color: var(--fail); }
-</style>
