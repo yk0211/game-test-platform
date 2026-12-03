@@ -1,0 +1,94 @@
+# ============================================================
+# Podman Compose 部署文件（rootless 优先）
+# 用法：podman compose up -d --build   （或 podman-compose up -d）
+# 兼容：文件同时被 podman compose / podman-compose / docker compose 识别
+# 注意：资源限制用 Compose 顶层字段 cpus / mem_limit，而非 Swarm 专属的
+#       deploy.resources.limits —— podman-compose 对后者支持不完整。
+# ============================================================
+
+name: gametest-mvp
+
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NITRO_PORT: 3000
+      DATA_DIR: /app/data
+      # 关键：Nuxt runtimeConfig 在运行时只认 NUXT_ 前缀的环境变量。
+      # .dockerignore 排除了 .env，构建阶段 process.env.XXX 为空会被固化进 .output，
+      # 必须在这里用 NUXT_ 前缀显式覆盖，否则 token 为空串 → CDP 连接 403。
+      NUXT_DATA_DIR: /app/data
+      # 录屏开关：默认关闭，只保留设备墙实时画面；需要 mp4 归档时设为 true
+      NUXT_RECORDING_ENABLED: ${NUXT_RECORDING_ENABLED:-false}
+      NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000
+      # 两台设备分散到两个独立 Browserless 容器：一个容器崩了不会拖垮另一台设备。
+      # 只有一台实例时把这里改成单端点即可。
+      NUXT_BROWSERLESS_ENDPOINTS: ${NUXT_BROWSERLESS_ENDPOINTS:-ws://browserless-1:3000,ws://browserless-2:3000}
+      NUXT_BROWSERLESS_TOKEN: ${BROWSERLESS_TOKEN}
+      NUXT_S3_ENDPOINT: http://rustfs:9000
+      NUXT_S3_BUCKET: ${S3_BUCKET:-gametest}
+      NUXT_S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      NUXT_S3_SECRET_KEY: ${S3_SECRET_KEY}
+    ports:
+      - "3000:3000"                      # 无 Caddy / 无反代：Nuxt 直接对宿主机开放
+    volumes:
+      # :Z = SELinux 重新打标签（Fedora/RHEL/CentOS 必需；Debian/Ubuntu 会忽略，无害）
+      # 容器内以 root 运行（node 镜像默认），rootless Podman 下映射为宿主机当前用户，
+      # 因此只要 data/ 属于当前用户即可写；若将来在 Dockerfile 里改成 USER node，
+      # 需另行处理 subuid/subgid 映射（见 README「常见问题」）。
+      - ../data:/app/data:Z
+    cpus: "2"
+    mem_limit: 2g
+    depends_on: [browserless-1, browserless-2, rustfs]
+    networks: [internal, egress]         # egress：访问 LLM / 被测游戏
+
+  browserless-1: &bl
+    image: ${BROWSERLESS_IMAGE}
+    restart: unless-stopped
+    shm_size: 2gb                        # Chrome 软渲染依赖 /dev/shm；rootless 下仍受宿主机上限约束
+    environment:
+      # 关闭鉴权：Playwright connectOverCDP 的两步流程里，第二步连 /json/version
+      # 返回的 webSocketDebuggerUrl（不带 token），v1 镜像会因 TOKEN 校验返回 403。
+      # 本容器无 ports 映射、仅在 internal 网络内，无公网暴露，关闭鉴权是安全的。
+      # 官方文档：不设 TOKEN 时所有端点均无鉴权。若将来要开鉴权，需改用带 token 的连接方案。
+      # TOKEN: ${BROWSERLESS_TOKEN}
+      CONCURRENT: 5
+      QUEUE: 10
+      # browserless v1（1.61.x）用 CONNECTION_TIMEOUT 控制会话空闲/连接超时，
+      # 默认 60000ms —— 会话跑满 60 秒就会被 SIGKILL（日志可见 "Sending SIGKILL signal"），
+      # 表现为画面定格、CDP 报 "Target page, context or browser has been closed"。
+      # 设为 -1 禁用，测试时长由用户/manual 步骤掌控。
+      CONNECTION_TIMEOUT: -1
+      TIMEOUT: 900000
+      HEALTH: "true"
+    cpus: "8"
+    mem_limit: 12g
+    networks: [internal, egress]
+  browserless-2: { <<: *bl }
+
+  rustfs:
+    image: docker.io/rustfs/rustfs:${RUSTFS_VERSION}   # 写全限定名，避免 Podman 短名歧义提示
+    restart: unless-stopped
+    environment:
+      RUSTFS_VOLUMES: /data/rustfs0
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
+      RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+    volumes: [rustfs_data:/data/rustfs0]               # named volume，无 SELinux 权限问题
+    healthcheck: { test: ["CMD", "curl", "-fsS", "http://localhost:9000/health"] }
+    cpus: "2"
+    mem_limit: 2g
+    networks: [internal]
+
+networks:
+  internal: { internal: true }
+  egress: {}
+
+volumes:
+  rustfs_data: {}

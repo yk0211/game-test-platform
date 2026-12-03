@@ -1,0 +1,547 @@
+import { chromium, type Browser, type BrowserContext, type Page, type CDPSession } from 'playwright-core'
+import { parse as parseYaml } from 'yaml'
+import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
+import { FrameRecorder } from './recorder'
+import { bus, eventTopic, statusTopic, takeoverTopic } from './bus'
+import { waitFinish } from './finish-signal'
+import { getGames, getDevices, getCases, getRun, saveRun } from './store'
+import { artifactKey, putObject } from './s3'
+import type { DeviceProfile, DeviceRun, RunEvent, RunRecord, WsClientMessage } from '#shared/types'
+
+const cfg = useRuntimeConfig()
+
+/** 浏览器启动参数：无 GPU 环境用 SwiftShader 软渲染 */
+const LAUNCH_ARGS = [
+  '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader',
+  '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required',
+  '--disable-dev-shm-usage', '--disable-renderer-backgrounding',
+  '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows',
+]
+
+interface Session {
+  browser: Browser
+  context: BrowserContext
+  page: Page
+  cdp: CDPSession
+}
+
+/**
+ * 打开一个 Browserless 会话并按设备画像做模拟。
+ * 多端点时按设备序号轮询：两台设备分散到不同容器，避免单点故障或资源竞争一起挂。
+ */
+async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Session> {
+  const endpoints = String(cfg.browserlessEndpoints || cfg.browserlessEndpoint || 'ws://browserless-1:3000')
+    .split(',').map(s => s.trim()).filter(Boolean)
+  const base = endpoints[deviceIdx % endpoints.length]!.replace(/\/$/, '')
+  const launch = encodeURIComponent(JSON.stringify({ headless: false, args: LAUNCH_ARGS }))
+  const url = `${base}?token=${encodeURIComponent(cfg.browserlessToken)}&launch=${launch}`
+  const browser = await chromium.connectOverCDP(url)
+  const context = await browser.newContext({
+    viewport: device.descriptor.viewport,
+    deviceScaleFactor: device.descriptor.deviceScaleFactor,
+    isMobile: device.descriptor.isMobile,
+    hasTouch: device.descriptor.hasTouch,
+    userAgent: device.descriptor.userAgent,
+  })
+  await context.addInitScript({ content: COCOS_BRIDGE_SOURCE })
+  const page = await context.newPage()
+  const cdp = await context.newCDPSession(page)
+  // 双保险：connectOverCDP 下 newContext 的模拟参数偶发不生效，显式用 CDP 再锁一次真实视口
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: device.descriptor.viewport.width,
+    height: device.descriptor.viewport.height,
+    deviceScaleFactor: device.descriptor.deviceScaleFactor,
+    mobile: device.descriptor.isMobile,
+  })
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: device.network.offline,
+    downloadThroughput: device.network.downloadThroughput,
+    uploadThroughput: device.network.uploadThroughput,
+    latency: device.network.latency,
+  })
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: device.cpuThrottle })
+  return { browser, context, page, cdp }
+}
+
+/** 记录事件：同时写内存事件数组与 WS 广播 */
+function emitEvent(run: RunRecord, dr: DeviceRun, deviceIdx: number, e: RunEvent) {
+  dr.events.push(e)
+  bus.emit(eventTopic(run.id), { runId: run.id, deviceIdx, event: e })
+}
+
+/** 挂载 console / pageerror / requestfailed 采集 */
+function attachCollectors(run: RunRecord, dr: DeviceRun, deviceIdx: number, page: Page) {
+  page.on('console', (msg) => {
+    const level = msg.type() === 'error' ? 'error' : msg.type() === 'warning' ? 'warn' : 'info'
+    emitEvent(run, dr, deviceIdx, { ts: Date.now(), level, type: 'console', text: msg.text().slice(0, 1000) })
+  })
+  page.on('pageerror', (err) => {
+    emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'pageerror', text: err.message.slice(0, 1000) })
+  })
+  page.on('requestfailed', (req) => {
+    emitEvent(run, dr, deviceIdx, {
+      ts: Date.now(), level: 'warn', type: 'request_failed',
+      text: `${req.method()} ${req.url()} - ${req.failure()?.errorText || ''}`.slice(0, 1000),
+    })
+  })
+}
+
+/** 挂载人工接管：监听 WS 指令并转成 touch/key 操作 */
+function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, deviceHasTouch: boolean): () => void {
+  const topic = takeoverTopic(run.id, deviceIdx)
+  const handler = (msg: WsClientMessage) => {
+    if (msg.type !== 'takeover') return
+    if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
+      tapAt(session.page, deviceHasTouch, msg.x, msg.y).catch(() => {})
+    } else if (msg.action === 'swipe'
+      && msg.fromX !== undefined && msg.fromY !== undefined
+      && msg.toX !== undefined && msg.toY !== undefined) {
+      // 滑动：用 CDP 触摸序列模拟手指拖动，实现下拉/滚动；非触屏设备退回鼠标拖拽
+      void swipeAt(session, deviceHasTouch, msg.fromX, msg.fromY, msg.toX, msg.toY).catch(() => {})
+    } else if (msg.action === 'key' && msg.key) {
+      const key = msg.key
+      // 异步串行：先聚焦输入框，再发送按键。否则页面跳转后焦点在 body，
+      // type/press 都打不到新页面的输入框（底部显示已发送、游戏里却没字）。
+      void (async () => {
+        await focusEditable(session.page)
+        // press() 只接受单个键名，传字符串（如注册账号 "hello"）会抛错被吞，
+        // 表现为游戏输入框里打字没反应。控制键用 press，普通文本用 type 逐字符输入。
+        const isControlKey = /^(Enter|Tab|Backspace|Delete|Escape|Esc|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Space|F\d{1,2}|Control|Shift|Alt|Meta)$/i.test(key)
+        if (isControlKey) await session.page.keyboard.press(key)
+        else await session.page.keyboard.type(key)
+      })().catch(() => {})
+    }
+  }
+  bus.on(topic, handler as any)
+  return () => bus.off(topic, handler as any)
+}
+
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+/** 根据设备是否支持触控选择点击方式，避免非触屏 context 调 touchscreen 报错 */
+async function tapAt(page: Page, hasTouch: boolean, x: number, y: number) {
+  if (hasTouch) await page.touchscreen.tap(x, y)
+  else await page.mouse.click(x, y)
+}
+
+/**
+ * 模拟手指拖动（下拉/滚动）。触屏设备走 CDP Input.dispatchTouchEvent 序列，
+ * 分量逐步移动并带短延时，让页面识别为真实手势而非瞬间跳变；
+ * 非触屏设备退回 mouse.down/move/up 拖拽。
+ */
+async function swipeAt(
+  session: Session,
+  hasTouch: boolean,
+  fromX: number, fromY: number, toX: number, toY: number,
+) {
+  const STEPS = 12
+  const STEP_DELAY = 16 // ms，约 60fps，贴近真实手势节奏
+  if (hasTouch) {
+    const tp = (x: number, y: number) => [{ x, y, radiusX: 2, radiusY: 2, force: 1 }]
+    await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: tp(fromX, fromY) })
+    for (let i = 1; i <= STEPS; i++) {
+      const t = i / STEPS
+      await session.cdp.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: tp(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t),
+      })
+      await sleep(STEP_DELAY)
+    }
+    await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  } else {
+    await session.page.mouse.move(fromX, fromY)
+    await session.page.mouse.down()
+    await session.page.mouse.move(toX, toY, { steps: STEPS })
+    await session.page.mouse.up()
+  }
+}
+
+/**
+ * 页面跳转（如点「获取验证码」进入下一页）后，浏览器焦点常落回 body。
+ * 此时直接 keyboard.type/press 打不到新页面的输入框，表现为「能发送但游戏里不显示文字」。
+ * 发送前遍历所有 frame 找可见输入框并聚焦；若当前焦点已在输入框则不动，避免抢焦点。
+ */
+async function focusEditable(page: Page): Promise<boolean> {
+  const frames = page.frames()
+
+  // 1) 焦点已在某个 frame 的输入框里：什么都不做，避免抢走用户当前输入位置
+  for (const frame of frames) {
+    try {
+      const active = await frame.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null
+        if (!el) return false
+        const tag = el.tagName.toLowerCase()
+        return tag === 'input' || tag === 'textarea' || el.isContentEditable
+      }).catch(() => false)
+      if (active) return true
+    } catch { /* 忽略无法访问的 frame */ }
+  }
+
+  // 2) 焦点丢了：从后往前找可见输入框（游戏页常嵌在 iframe 里，主 frame 多是空壳）
+  for (const frame of [...frames].reverse()) {
+    try {
+      const found = await frame.evaluate(() => {
+        const candidates = Array.from(
+          document.querySelectorAll('input, textarea, [contenteditable="true"]'),
+        ) as HTMLElement[]
+        const visible = candidates.filter((el) => {
+          const input = el as HTMLInputElement
+          if (input.disabled || input.readOnly) return false
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0) return false
+          const s = getComputedStyle(el)
+          return s.visibility !== 'hidden' && s.display !== 'none'
+        })
+        if (!visible.length) return false
+        // 同页多个输入框时优先最后一个：跳转后新出现的通常是当前步骤要填的那个
+        visible[visible.length - 1]!.focus()
+        return true
+      }).catch(() => false)
+      if (found) return true
+    } catch { /* 忽略无法访问的 frame（跨域 iframe 等） */ }
+  }
+  return false
+}
+
+/** runStep 上下文：游戏就绪配置 + 用例顶层超时 */
+interface StepContext {
+  game: { engine: string; readyCondition?: string }
+  defaultTimeout: number
+}
+
+/**
+ * 探测页面是否就绪：支持 cocos / dom / expression 三种模式。
+ * 遍历所有 frame——Cocos 游戏常嵌在 iframe 里，而 addInitScript 会注入每个 frame，
+ * 只看主 frame 会永远探测不到 cocos 引擎。任一 frame 满足即视为就绪。
+ */
+async function probeReady(page: Page, mode: string, expression?: string): Promise<boolean> {
+  for (const frame of page.frames()) {
+    const ok = await frame.evaluate(({ mode: m, expr }) => {
+      const api = (window as any).__GAME_TEST__
+      if (m === 'expression') {
+        if (!expr) return false
+        try { return !!Function(`return (${expr})`)() } catch { return false }
+      }
+      if (m === 'dom') return !!(api?.domReady && api.domReady())
+      // cocos（默认）
+      return !!(api?.ready && api.ready())
+    }, { mode, expr: expression }).catch(() => false)
+    if (ok) return true
+  }
+  return false
+}
+
+/** 跨所有 frame 查找 Cocos 节点，返回节点 + 所在 frame 相对主页面的偏移量 */
+async function findNodeAnyFrame(page: Page, path: string): Promise<{ node: any; offsetX: number; offsetY: number } | null> {
+  for (const frame of page.frames()) {
+    try {
+      const node = await frame.evaluate((p) => (window as any).__GAME_TEST__?.findNode?.(p), path).catch(() => null)
+      if (!node) continue
+      // iframe 内的坐标需叠加其在父页面中的偏移（可能多层嵌套）
+      let offsetX = 0
+      let offsetY = 0
+      let f: any = frame
+      while (f && f !== page.mainFrame()) {
+        const el = await f.frameElement?.().catch(() => null)
+        if (el) {
+          const r = await el.boundingBox().catch(() => null)
+          if (r) { offsetX += r.x; offsetY += r.y }
+        }
+        f = f.parentFrame?.() || null
+      }
+      return { node, offsetX, offsetY }
+    } catch { /* 忽略无法访问的 frame */ }
+  }
+  return null
+}
+
+/** 执行 DSL 中的一步 */
+async function runStep(
+  step: Record<string, any>,
+  run: RunRecord,
+  dr: DeviceRun,
+  deviceIdx: number,
+  session: Session,
+  recorder: FrameRecorder,
+  hasTouch: boolean,
+  ctx: StepContext,
+) {
+  const { page } = session
+  const key = Object.keys(step)[0]
+  if (!key) return
+  const arg = step[key]
+
+  switch (key) {
+    case 'waitReady': {
+      // 优先级：步骤显式 mode > game.readyCondition > 按引擎自动推断
+      const explicitMode = typeof arg === 'string' ? undefined : arg?.mode
+      const expression = (typeof arg === 'string' ? undefined : arg?.expression) || ctx.game.readyCondition
+      const mode = explicitMode || (expression ? 'expression' : (ctx.game.engine === 'other' ? 'dom' : 'cocos'))
+      const timeout = parseDuration(typeof arg === 'string' ? undefined : arg?.timeout, ctx.defaultTimeout)
+      const start = Date.now()
+      let lastProbe = ''
+      while (Date.now() - start < timeout) {
+        if (await probeReady(page, mode, expression)) {
+          emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'ready', text: `页面就绪（mode=${mode}）` })
+          return
+        }
+        lastProbe = mode
+        await sleep(300)
+      }
+      throw new Error(`waitReady 超时（${timeout}ms，mode=${mode}）：请检查引擎配置/就绪条件，页面可能非 Cocos`)
+    }
+    case 'waitSelector': {
+      // 等待 H5 阶段的元素出现（支持 iframe：frame 填 iframe 的 CSS 选择器）
+      const selector = typeof arg === 'string' ? arg : arg?.selector
+      if (!selector) throw new Error('waitSelector 缺少 selector')
+      const timeout = parseDuration(arg?.timeout, ctx.defaultTimeout)
+      const frameSel = arg?.frame
+      const loc = frameSel ? page.frameLocator(frameSel).locator(selector) : page.locator(selector)
+      await loc.first().waitFor({ state: arg?.state || 'visible', timeout })
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'waitSelector', text: selector })
+      return
+    }
+    case 'clickSelector': {
+      // 点击 H5 元素（如 lobby 里的游戏入口），支持 iframe；点击后可用于进入 Cocos 游戏
+      const selector = typeof arg === 'string' ? arg : arg?.selector
+      if (!selector) throw new Error('clickSelector 缺少 selector')
+      const timeout = parseDuration(arg?.timeout, ctx.defaultTimeout)
+      const frameSel = arg?.frame
+      const loc = frameSel ? page.frameLocator(frameSel).locator(selector) : page.locator(selector)
+      await loc.first().click({ timeout })
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'clickSelector', text: selector })
+      return
+    }
+    case 'navigate': {
+      // 主动导航到 URL（支持相对路径基于当前页），用于 H5 → 游戏页的页面跳转
+      const to = typeof arg === 'string' ? arg : arg?.url
+      if (!to) throw new Error('navigate 缺少 url')
+      await page.goto(to, { waitUntil: 'domcontentloaded', timeout: parseDuration(arg?.timeout, 60_000) })
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'navigate', text: to })
+      return
+    }
+    case 'screenshot': {
+      const name = typeof arg === 'string' ? arg : (arg?.name || 'shot')
+      const buf = await page.screenshot({ type: 'jpeg', quality: 70 })
+      const keyName = artifactKey(run.id, deviceIdx, `${name}-${Date.now()}.jpg`)
+      // 截图走服务端直接上传（Buffer 小，省一次签发往返）
+      await putObject(keyName, buf, 'image/jpeg')
+      dr.screenshots.push(keyName)
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'screenshot', text: keyName })
+      return
+    }
+    case 'clickNode': {
+      const path = typeof arg === 'string' ? arg : arg?.path
+      const found = await findNodeAnyFrame(page, path)
+      if (!found || found.node.x === undefined) throw new Error(`clickNode 未找到节点或无坐标：${path}`)
+      await tapAt(page, hasTouch, found.node.x + found.offsetX, found.node.y + found.offsetY)
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'clickNode', text: path })
+      return
+    }
+    case 'clickPoint': {
+      const vp = page.viewportSize() || { width: 1280, height: 720 }
+      const x = arg.unit === 'ratio' ? arg.x * vp.width : arg.x
+      const y = arg.unit === 'ratio' ? arg.y * vp.height : arg.y
+      await tapAt(page, hasTouch, x, y)
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'clickPoint', text: `${x},${y}` })
+      return
+    }
+    case 'wait': {
+      await sleep(parseDuration(typeof arg === 'string' ? arg : arg?.ms, 1000))
+      return
+    }
+    case 'manual': {
+      // 人工接管阶段：时间完全由用户掌控，不受用例顶层 timeout 约束。
+      // runner 在这里挂起，直到用户在设备墙点「结束测试」（WS finish → publishFinish）。
+      const prompt = typeof arg === 'string' ? arg : arg?.prompt
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'info', type: 'manual',
+        text: prompt || '进入人工接管：请在设备墙操作游戏，完成后点「结束测试」',
+      })
+      await waitFinish(run.id, deviceIdx)
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'manual', text: '人工测试已结束，继续后续步骤' })
+      return
+    }
+    case 'assert': {
+      if (arg.nodeVisible) {
+        const found = await findNodeAnyFrame(page, arg.nodeVisible)
+        if (!found || !found.node.active) throw new Error(`assert 节点不可见：${arg.nodeVisible}`)
+      }
+      if (arg.noPageError) {
+        const errs = dr.events.filter(e => e.type === 'pageerror')
+        if (errs.length) throw new Error(`assert 存在 pageerror：${errs[0]?.text || ''}`)
+      }
+      if (arg.fps?.p5) {
+        const min = Number(String(arg.fps.p5).replace(/[^0-9.]/g, ''))
+        const fps = await page.evaluate(() => (window as any).__GAME_TEST__?.fps || [])
+        const p5 = percentile(fps, 5)
+        dr.fpsP5 = p5
+        if (p5 < min) throw new Error(`assert FPS p5=${p5} 低于 ${min}`)
+      }
+      return
+    }
+    case 'collectPerf': {
+      const duration = parseDuration(arg?.duration, 10_000)
+      await sleep(duration)
+      const fps = await page.evaluate(() => (window as any).__GAME_TEST__?.fps || [])
+      dr.fpsP5 = percentile(fps, 5)
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'perf', text: `fps_p5=${dr.fpsP5}` })
+      return
+    }
+    case 'ai': {
+      throw new Error('AI 用例属于 Phase 1b，本版未启用')
+    }
+    default:
+      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'warn', type: 'dsl', text: `未知步骤 ${key}，已跳过` })
+  }
+}
+
+function parseDuration(v: any, fallback: number): number {
+  if (typeof v === 'number') return v
+  if (typeof v !== 'string') return fallback
+  const m = v.match(/^([\d.]+)\s*(ms|s)?$/)
+  if (!m) return fallback
+  const n = parseFloat(m[1] ?? '0')
+  return m[2] === 's' ? n * 1000 : n
+}
+
+function percentile(values: number[], p: number): number {
+  if (!values.length) return 0
+  const arr = [...values].sort((a, b) => a - b)
+  const i = Math.max(0, Math.ceil((p / 100) * arr.length) - 1)
+  return arr[i] ?? 0
+}
+
+/** 执行单设备运行（由内存队列调度，每个占 1 个槽） */
+export async function executeDeviceRun(
+  runId: string,
+  deviceIdx: number,
+  device: DeviceProfile,
+): Promise<void> {
+  const run = getRun(runId)
+  if (!run) return
+  const dr = run.devices[deviceIdx]
+  if (!dr) return
+  dr.status = 'running'
+  dr.startedAt = Date.now()
+  // 整体运行状态：首个设备开跑时 queued → running，前端据此启用交互（active）
+  if (run.status === 'queued') {
+    run.status = 'running'
+    run.startedAt = run.startedAt || Date.now()
+  }
+  // 锁定设备画像快照：运行详情要按这个真实尺寸展示，而不是 UI 固定格子
+  dr.deviceId = device.id
+  dr.category = device.category
+  dr.viewport = { ...device.descriptor.viewport }
+  dr.deviceScaleFactor = device.descriptor.deviceScaleFactor
+  bus.emit(statusTopic(runId), { runId, deviceIdx, status: 'running' })
+  saveRun(run)
+
+  let session: Session | null = null
+  let recorder: FrameRecorder | null = null
+  let detachTakeover: (() => void) | null = null
+  let watchdog: ReturnType<typeof setInterval> | null = null
+
+  try {
+    const game = getGames().find(g => g.id === run.gameId)
+    const testCase = getCases().find(c => c.id === run.caseId)
+    if (!game || !testCase) throw new Error('游戏或用例不存在')
+
+    session = await openSession(device, deviceIdx)
+    recorder = new FrameRecorder(runId, deviceIdx, (e) => emitEvent(run, dr, deviceIdx, e), !!cfg.recordingEnabled)
+    detachTakeover = attachTakeover(run, session, deviceIdx, device.descriptor.hasTouch)
+
+    // screencast：一路给设备墙，一路给录屏，逐帧 Ack
+    // 看门狗：页面导航/跨进程跳转/渲染卡顿时 CDP 会停止发帧，且不会自动恢复。
+    // 这会表现为该设备画面定格；若两路同停则多因共享进程资源被打满。
+    // 这里检测帧停滞超过 6s 就重发 startScreencast，让画面自愈。
+    let lastFrameAt = Date.now()
+    let frameCount = 0
+    let restarting = false
+    let sessionDead = false
+    // 会话一旦被关闭（容器重启 / OOM / Browserless 超时），CDP 对象就永久失效。
+    // 此时必须停掉看门狗，否则会像下面日志那样每 6 秒对死会话重试一次，刷屏且掩盖真实错误。
+    const markDead = (reason: string) => {
+      if (sessionDead || dr.status !== 'running') return
+      sessionDead = true
+      if (watchdog) { clearInterval(watchdog); watchdog = null }
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'error', type: 'run_error',
+        text: `浏览器会话已关闭：${reason}`,
+      })
+      console.error(`[screencast] 会话已关闭 run=${runId} idx=${deviceIdx}: ${reason}`)
+    }
+    // finally 里正常关闭 context/browser 时 dr.status 已不是 running，不会误报。
+    session.browser.on('disconnected', () => markDead('浏览器连接断开（Browserless 容器可能重启或 OOM）'))
+    session.context.on('close', () => markDead('页面上下文关闭'))
+    session.page.on('close', () => markDead('页面关闭'))
+    const startFrameStream = () => session!.cdp.send('Page.startScreencast', { format: 'jpeg', quality: 65, everyNthFrame: 2 })
+    session.cdp.on('Page.screencastFrame', (payload: any) => {
+      const frame = Buffer.from(payload.data, 'base64')
+      lastFrameAt = Date.now()
+      frameCount++
+      recorder?.push(frame)
+      session?.cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {})
+    })
+    await startFrameStream()
+    watchdog = setInterval(() => {
+      if (sessionDead || restarting) return
+      const idle = Date.now() - lastFrameAt
+      if (idle < 6000) return
+      restarting = true
+      console.warn(`[screencast] run=${runId} idx=${deviceIdx} 帧停滞 ${idle}ms（累计 ${frameCount} 帧），尝试重启帧流`)
+      void startFrameStream().catch((e: any) => {
+        const msg = e?.message || String(e)
+        if (/has been closed|Target closed|disconnected/i.test(msg)) markDead(msg)
+        else console.error(`[screencast] 重启帧流失败 run=${runId} idx=${deviceIdx}: ${msg}`)
+      }).finally(() => {
+        restarting = false
+        if (!sessionDead) lastFrameAt = Date.now()
+      })
+    }, 3000)
+
+    attachCollectors(run, dr, deviceIdx, session.page)
+    await session.page.goto(game.url, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+
+    // 实测浏览器视口：确认 newContext 的 viewport/DPR 真的生效（页面自身 viewport meta 也会在此暴露）
+    const actual = await session.page.evaluate(() => ({
+      width: window.innerWidth,
+      height: window.innerHeight,
+      dpr: window.devicePixelRatio,
+    }))
+    dr.actualViewport = actual
+    const configured = device.descriptor.viewport
+    emitEvent(run, dr, deviceIdx, {
+      ts: Date.now(), level: 'info', type: 'viewport',
+      text: `配置 ${configured.width}×${configured.height} @${device.descriptor.deviceScaleFactor}x ｜ 实测 ${actual.width}×${actual.height} @${actual.dpr}x`,
+    })
+
+    const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
+    const ctx: StepContext = {
+      game: { engine: game.engine, readyCondition: game.readyCondition },
+      defaultTimeout: parseDuration(doc.timeout, 60_000),
+    }
+    for (const step of doc.steps || []) {
+      await runStep(step, run, dr, deviceIdx, session, recorder, device.descriptor.hasTouch, ctx)
+    }
+
+    const videoKey = await recorder.finish(artifactKey(runId, deviceIdx, 'video.mp4'))
+    if (videoKey) dr.videoKey = videoKey
+    dr.status = 'ok'
+    emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'done', text: '设备运行完成' })
+  } catch (err: any) {
+    dr.status = 'failed'
+    dr.error = err?.message || String(err)
+    emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
+    recorder?.abort()
+  } finally {
+    if (watchdog) clearInterval(watchdog)
+    detachTakeover?.()
+    await session?.cdp.detach().catch(() => {})
+    await session?.context.close().catch(() => {})
+    await session?.browser.close().catch(() => {})
+    dr.finishedAt = Date.now()
+    bus.emit(statusTopic(runId), { runId, deviceIdx, status: dr.status })
+    saveRun(run)
+  }
+}

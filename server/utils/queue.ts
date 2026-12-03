@@ -1,0 +1,123 @@
+import PQueue from 'p-queue'
+import { getRun, saveRun, newId, getCases } from './store'
+import { executeDeviceRun } from './runner'
+import { getDevices } from './store'
+import type { CreateRunInput, RunRecord, DeviceRun } from '#shared/types'
+
+/**
+ * 内存队列：并发硬上限 = 10 个设备槽。
+ * 用 p-queue 而非 BullMQ，代价是进程重启后 queued/running 任务丢失（由 startup 插件标记 interrupted）。
+ */
+export const queue = new PQueue({ concurrency: 10 })
+
+/** 每个设备画像展开的窗口数：默认 4，范围 1–10，总窗口数硬上限 10 */
+function resolveInstances(raw: number | undefined): number {
+  if (raw === undefined) return 4
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1 || n > 10) throw new Error('每设备窗口数需在 1–10 之间')
+  return n
+}
+
+/** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
+export function submitRun(input: CreateRunInput): RunRecord {
+  const devices = getDevices()
+  const selected = input.deviceIds
+    .map(id => devices.find(d => d.id === id))
+    .filter((d): d is NonNullable<typeof d> => !!d)
+
+  if (!selected.length) throw new Error('未选择任何有效设备')
+
+  const instances = resolveInstances(input.instances)
+  // 选 1 台设备 × 4 窗口 = 4 个真正独立的会话（各自独立 Chrome 进程 + Context），互不污染
+  const expanded = selected.flatMap(device =>
+    Array.from({ length: instances }, (_, instanceIndex) => ({ device, instanceIndex })),
+  )
+  if (expanded.length > 10) {
+    throw new Error(`总窗口数 ${expanded.length} 超过上限 10（${selected.length} 台 × ${instances} 窗口）`)
+  }
+
+  const run: RunRecord = {
+    id: newId('run'),
+    gameId: input.gameId,
+    caseId: input.caseId,
+    deviceIds: input.deviceIds,
+    instances,
+    status: 'queued',
+    createdAt: Date.now(),
+    devices: expanded.map(({ device, instanceIndex }) => ({
+      name: instances > 1 ? `${device.name} #${instanceIndex + 1}` : device.name,
+      status: 'pending' as const,
+      deviceId: device.id,
+      sourceDeviceId: device.id,
+      instanceIndex,
+      screenshots: [],
+      events: [],
+    })) as DeviceRun[],
+  }
+  saveRun(run)
+
+  // 每个设备任务独立跟踪，避免用全局 onIdle() 误判其它并发运行的 run
+  const tasks = expanded.map(({ device }, idx) =>
+    queue.add(async () => {
+      try {
+        await executeDeviceRun(run.id, idx, device)
+      } catch (err: any) {
+        // executeDeviceRun 内部已捕获大部分异常，这里兜底队列层异常
+        const latest = getRun(run.id)
+        const dr = latest?.devices[idx]
+        if (!latest || !dr) return
+        dr.status = 'failed'
+        dr.error = err?.message || String(err)
+        saveRun(latest)
+      }
+    }),
+  )
+
+  // 单设备硬超时：防止某个 CDP 调用永久挂起，拖住整个 run 不汇总。
+  // 但含 manual（人工接管）步骤的用例，时间由用户掌控，不能设超时——否则长时间手工测试会被掐断。
+  const testCase = getCases().find(c => c.id === input.caseId)
+  const hasManual = !!testCase && /(^|\n)\s*-\s*manual\b/.test(testCase.yaml)
+  const DEVICE_HARD_TIMEOUT = 5 * 60_000
+  const guarded = tasks.map((task, idx) => {
+    if (hasManual) return task // 人工测试：完全不设硬超时
+    return Promise.race([
+      task,
+      new Promise<void>((resolve) => setTimeout(() => {
+        const latest = getRun(run.id)
+        const dr = latest?.devices[idx]
+        if (dr && (dr.status === 'running' || dr.status === 'pending')) {
+          dr.status = 'failed'
+          dr.error = `设备运行硬超时（${DEVICE_HARD_TIMEOUT / 1000}s）`
+          dr.finishedAt = Date.now()
+          saveRun(latest!)
+        }
+        resolve()
+      }, DEVICE_HARD_TIMEOUT)),
+    ])
+  })
+
+  // 本 run 的所有子任务结束后才汇总状态（用 guarded，超时任务也会被计入）
+  void Promise.allSettled(guarded).then(() => {
+    const latest = getRun(run.id)
+    if (!latest || latest.status === 'interrupted') return
+    // 汇总时把仍非终态的设备统一标 failed（覆盖竞态遗漏）
+    for (const d of latest.devices) {
+      if (d.status === 'running' || d.status === 'pending') {
+        d.status = 'failed'
+        d.error = d.error || '运行结束但仍未完成任务'
+        d.finishedAt = d.finishedAt || Date.now()
+      }
+    }
+    const allOk = latest.devices.every(d => d.status === 'ok')
+    latest.status = allOk ? 'done' : 'failed'
+    latest.finishedAt = Date.now()
+    if (!allOk) latest.error = `${latest.devices.filter(d => d.status === 'failed').length} 个窗口失败`
+    saveRun(latest)
+  })
+
+  return run
+}
+
+export function queueStats() {
+  return { pending: queue.pending, size: queue.size, concurrency: queue.concurrency }
+}

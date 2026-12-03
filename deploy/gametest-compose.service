@@ -1,0 +1,32 @@
+# 可选：rootless 开机自启（systemd user unit）
+#
+# 安装步骤：
+#   mkdir -p ~/.config/systemd/user
+#   cp gametest-compose.service ~/.config/systemd/user/
+#   # 先把 WorkingDirectory 改成你机器上 deploy/ 的绝对路径
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now gametest-compose.service
+#
+# 说明：
+#   - rootless Podman 下 compose 里的 `restart: unless-stopped` 只在容器层面生效，
+#     宿主机重启后不会自动拉起；用这个 unit 补上开机启动。
+#   - 需要让 user session 在退出后仍保持（必要时执行 loginctl enable-linger $USER）。
+#   - 若希望系统级（root）运行，把 unit 放到 /etc/systemd/system/ 并去掉 User 相关限制，
+#     改用 `sudo systemctl enable --now gametest-compose`。
+
+[Unit]
+Description=Game Test Platform (Podman Compose)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/absolute/path/to/game-test-platform/deploy
+ExecStartPre=/usr/bin/podman compose pull
+ExecStart=/usr/bin/podman compose up -d --build
+ExecStop=/usr/bin/podman compose down
+TimeoutStartSec=0
+
+[Install]
+WantedBy=default.target

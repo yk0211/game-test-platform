@@ -1,0 +1,24 @@
+# 关键：绝不把宿主机依赖带进镜像，否则 Linux 容器内 .bin/nuxt 等 shim 无法执行（exit 127）
+node_modules
+
+# 构建产物由容器内 npm run build 重新生成，不能复用宿主机的
+.nuxt
+.output
+.nitro
+.data
+
+# 运行时数据与本地配置
+data
+.env
+.env.*
+*.log
+
+# 版本控制与编辑器
+.git
+.gitignore
+.vscode
+.idea
+**/*.swp
+
+# 说明：package.json 与 package-lock.json 必须保留，
+# Dockerfile 依赖它们先执行 npm install 装 Linux 版依赖。

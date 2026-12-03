@@ -1,0 +1,30 @@
+{
+  "name": "game-test-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "start": "node .output/server/index.mjs",
+    "typecheck": "nuxt typecheck"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.890.0",
+    "@aws-sdk/s3-request-presigner": "^3.890.0",
+    "nuxt": "^4.1.0",
+    "p-queue": "^8.1.0",
+    "playwright-core": "^1.55.0",
+    "vue": "^3.5.0",
+    "vue-router": "^4.4.0",
+    "yaml": "^2.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0",
+    "vue-tsc": "^3.3.14"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

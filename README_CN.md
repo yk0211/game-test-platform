@@ -1,0 +1,220 @@
+# 游戏多设备测试平台（MVP）
+
+[English](./README.md) · **简体中文**
+
+在同一脚本下对多个移动设备画像并行测试的最小平台。单个 **Nuxt 4** 进程承载 UI、REST API、内存队列和 WebSocket Hub。浏览器兼容由 **Browserless**（Chrome）提供，产物存到 **RustFS**（S3 兼容）。无 Redis、无 PostgreSQL、无 Caddy。
+
+容器运行时用 **Podman**（rootless 优先），应用代码本身不依赖 Docker。
+
+## 功能特性
+
+- 一个用例可跨多个设备画像运行，也可从**单个画像开多个独立窗口**——每个窗口是独立浏览器进程与 Context，Cookie、存储、生命周期互不干扰。
+- **实时设备墙**：观看每路 screencast，可点击、滑动、输入文本到正在运行的游戏，实现人工接管。
+- **`manual` 人工步骤无超时**——测试何时结束由你决定，顶部「结束全部窗口」一键收尾。
+- **按需截图/录屏**：在设备墙上想什么时候抓就什么时候抓，不由 DSL 自动触发。
+- 混合引擎用例：H5 大厅 → Cocos 2.x/3.x 游戏，一个脚本里同时做 DOM 与引擎就绪检测。
+
+## 效果图
+
+从单个 `iPhone 17 Pro Max` 画像开出的 4 个独立窗口并行运行。每个窗口都有独立的实时画面、截图/录屏按钮和人工接管控件。
+
+![四窗口设备墙效果图](./docs/screenshot-device-wall.jpg)
+
+## 架构
+
+```
+浏览器 ──HTTP/WS──> Nuxt 4（单进程）
+                      │  UI + API + p-queue + WebSocket Hub + JSON 存储
+                      ├─ CDP ─> browserless-1  (Chrome，设备序号 0,2,4...)
+                      ├─ CDP ─> browserless-2  (Chrome，设备序号 1,3,5...)
+                      └─ S3  ─> rustfs         (截图 / 录屏)
+```
+
+每个设备窗口是独立的 `connectOverCDP` 会话，各有独立 Chrome 进程和浏览器 Context。设备序号在两个 Browserless 容器间轮询分配，一个容器故障不会拖垮所有窗口。
+
+## 技术栈
+
+- Nuxt 4 / Nitro（单进程：UI + API + WebSocket）
+- playwright-core（`connectOverCDP`）
+- p-queue（内存队列，并发上限 10）
+- yaml（DSL 解析）
+- @aws-sdk/client-s3（对接 RustFS）
+- ffmpeg（screencast → mp4，默认关闭）
+- Podman Compose（部署；无守护进程、rootless）
+
+## 快速开始
+
+```bash
+npm install
+npm run dev
+# 打开 http://localhost:3000
+```
+
+本地开发需要可访问的 Browserless 和 S3 端点。最简单的方式是先用 Podman Compose 起依赖（见下）。
+
+## Podman 部署
+
+前置：Podman 4.7+（`podman --version`）。`podman compose` 需要后端——安装 `podman-compose`（pip）或确保有 `docker-compose`。
+
+```bash
+cd deploy
+cp .env.example .env
+# 编辑 .env：设置 BROWSERLESS_TOKEN、RUSTFS 密钥
+podman compose up -d --build
+# 打开 http://<host>:3000
+```
+
+说明：
+
+- 容器 **rootless** 运行，无 daemon；`web` 直接监听 `:3000`，无反代、无 TLS，适合内网。公网访问请自行加网关。
+- 宿主机 `../data` 挂到容器 `/app/data`，带 `:Z`（SELinux 重打标签）。目录需属于当前用户。
+- 镜像均用全限定名，避免 Podman 短名歧义。
+- 资源限制用 Compose 顶层 `cpus` / `mem_limit`，不用 Swarm 专属的 `deploy.resources.limits`。
+- **Browserless v1** 用 `CONNECTION_TIMEOUT`（默认 60 秒）。`compose.yaml` 里已设为 `-1` 禁用——否则长会话跑满 60 秒会被 SIGKILL，实时画面定格。
+
+开机自启（可选）：rootless 下 `restart: unless-stopped` 不跨宿主机重启。按 `deploy/gametest-compose.service` 顶部注释安装为 systemd user unit；必要时先 `loginctl enable-linger $USER`。
+
+常用运维命令：
+
+```bash
+podman compose ps                 # 看状态
+podman compose logs -f web        # 跟日志
+podman compose restart web        # 重启应用
+podman compose down               # 停止并移除容器（保留 named volume）
+podman compose down -v            # 连 rustfs_data 卷一起删（会丢产物，慎用）
+podman compose exec web sh        # 进容器排查
+```
+
+> 执行 `podman compose up -d --build web` 重建会连带重启 Browserless 容器，断开活跃 CDP 会话。重建前请先结束或停止正在跑的测试。
+
+## 使用流程
+
+1. 在首页**新增游戏**：填被测游戏 URL（Cocos 2.x/3.x 或普通 H5 均可，需可匿名访问）。
+2. 在搜索框**选择设备**（最多 10 个画像，iPhone 按新型号置顶）。设置**每设备窗口数**（默认 4，范围 1–10）。总窗口数上限 10——例如 1 台 × 4 窗口 = 4 个独立窗口；2 × 4 = 8。
+3. 选**用例**（需要的话先在游戏「管理」页新建），点「启动运行」。
+4. 运行详情页「设备墙」标签显示每个窗口。点击画面、滑动滚动、或用底部输入框打字——都会实时转发到对应浏览器会话。
+5. 每个窗口下方的「截图 / 录屏」按钮按需抓取。结果在「报告」标签查看。
+6. 完成后点顶部「**结束全部窗口**」（或每个窗口的「结束测试」按钮）。含 `manual` 步骤的用例无超时，会一直等你。
+7. 「报告」标签显示结果、事件和所有截图。
+
+## 多窗口隔离
+
+选择单个设备画像开 N 个窗口，会创建 N 个独立浏览器会话：
+
+| 层次 | 隔离方式 |
+|---|---|
+| 进程 | 每窗口独立 Chrome 进程，崩溃只影响自己 |
+| 数据 | 每窗口独立 Context，Cookie / localStorage / 登录态分开 |
+| 容器 | 窗口在两个 Browserless 容器间轮询分配 |
+| 控制 | 帧流、点击/滑动/按键、结束信号全部按 `deviceIdx` 路由 |
+
+唯一共享的是 Node Web 进程，它只转发消息，不持有浏览器状态。
+
+## DSL 示例
+
+### 混合引擎（推荐：H5 大厅 → Cocos 游戏）
+
+游戏常有 H5 落地页，点进某个游戏后才进入 Cocos。用多阶段表达：
+
+```yaml
+name: 混合引擎冒烟
+timeout: 240s
+steps:
+  # 阶段一：H5 主页面
+  - waitReady: { mode: dom }
+  - waitSelector: { selector: ".game-list", timeout: 180s }
+  # 阶段二：点击进入游戏（iframe 内元素用 frame 指定）
+  - clickSelector: { selector: "text=开始游戏", timeout: 30s }
+  - wait: 2s
+  # 阶段三：进入后是 Cocos3，等引擎就绪（自动遍历所有 iframe）
+  - waitReady: { mode: cocos, timeout: 180s }
+  - collectPerf: { duration: 10s }
+  # 截图 / 录屏请在设备墙点按钮，不由 DSL 自动截图
+```
+
+### 纯 Cocos 游戏
+
+```yaml
+name: 新手引导冒烟
+timeout: 180s
+steps:
+  - waitReady: { mode: cocos, timeout: 60s }
+  - clickNode: Canvas/Splash/btn_start
+  - clickPoint: { x: 0.5, y: 0.82, unit: ratio }
+  - wait: 1500ms
+  - collectPerf: { duration: 10s }
+  - assert:
+      fps: { p5: ">=20" }
+```
+
+### 支持步骤
+
+| 步骤 | 参数 | 说明 |
+|---|---|---|
+| `waitReady` | `mode: dom\|cocos\|expression`、`expression`、`timeout` | 就绪检测。省略 mode 时按游戏引擎推断；cocos 用 `__GAME_TEST__.ready()`，dom 用 DOM 有内容判定；遍历所有 iframe |
+| `waitSelector` | `selector`、`frame`、`state`、`timeout` | 等 H5 元素出现 |
+| `clickSelector` | `selector`、`frame`、`timeout` | 点击 H5 元素（如大厅入口） |
+| `navigate` | `url`、`timeout` | 主动跳转到 URL（支持相对路径） |
+| `clickNode` | `path`（字符串或 `{path}`） | 点 Cocos 节点，跨 iframe 自动加偏移 |
+| `clickPoint` | `{x, y, unit: ratio\|px}` | 按比例或像素点坐标 |
+| `wait` | `1500ms` / `2s` | 等待 |
+| `manual` | 提示字符串或 `{prompt}` | 人工接管：运行在此暂停，直到你点结束。**无超时** |
+| `assert` | `nodeVisible` / `noPageError` / `fps.p5` | 断言 |
+| `collectPerf` | `{duration}` | 采集 FPS 并算 p5 |
+
+说明：
+
+- 一个用例里可以多次 `waitReady`，用不同 mode 实现「先 H5 后 Cocos」。
+- 游戏配置的 `readyCondition`（JS 表达式）优先级高于引擎推断；步骤里的 `mode`/`expression` 优先级最高。
+- 用例顶层 `timeout` 是各步骤默认值；步骤可覆盖。**但 `manual` 不受步骤 timeout 和队列硬超时限制**，会一直等你点结束。
+- 含 `manual` 的用例跳过 5 分钟设备硬超时，适合时间不可控的手工测试。
+- `ai` 属于 Phase 1b，本版会抛错。
+
+## 目录结构
+
+```
+app/                    前端（pages / components / composables）
+server/api/             REST API
+server/routes/_ws/      WebSocket 帧广播与接管
+server/utils/           store / bus / queue / runner / recorder / s3 / cocos-bridge
+server/plugins/         startup：确保 bucket + 重置中断任务
+shared/types.ts         前后端共享类型
+data/                   JSON 状态与产物（运行时挂到容器）
+deploy/
+  compose.yaml          Podman Compose（同时被 docker compose 识别）
+  .env.example          环境变量样例
+  gametest-compose.service  可选：rootless 开机自启 unit
+```
+
+## 关键配置
+
+所有配置在 `nuxt.config.ts` 的 `runtimeConfig`，由环境变量覆盖。运行时 Nuxt 只认 `NUXT_` 前缀，所以 `compose.yaml` 显式设置了 `NUXT_*` 变量。
+
+| 变量 | 说明 |
+|---|---|
+| `DATA_DIR` / `NUXT_DATA_DIR` | JSON 数据目录（容器内 `/app/data`） |
+| `BROWSERLESS_ENDPOINT` / `NUXT_BROWSERLESS_ENDPOINT` | 主 Browserless CDP 端点 |
+| `BROWSERLESS_ENDPOINTS` / `NUXT_BROWSERLESS_ENDPOINTS` | 逗号分隔多端点，按设备序号轮询 |
+| `BROWSERLESS_TOKEN` | Browserless Token（compose 里已注释——内网无鉴权） |
+| `S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY` | RustFS 连接 |
+| `NUXT_RECORDING_ENABLED` | 启用 mp4 录屏（默认 `false`） |
+
+## 已知限制（MVP 取舍）
+
+- 进程重启会丢失运行中的任务（启动时标记 `interrupted`，需手动重跑）。
+- 只支持单进程，EventEmitter 和内存队列不跨进程。
+- 无用户鉴权、无视觉回归、无失败重试。
+- Node 进程是控制面（消息转发）的单点，但浏览器会话本身互相隔离。
+- 产物积累很多时需引入数据库 / 外部对象存储生命周期策略。
+
+## 常见问题（Podman 相关）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `data/` 写不进、报 permission denied | SELinux 阻止 bind mount，或目录不属于当前用户 | 保留 `../data:/app/data:Z` 的 `:Z`；`chown -R $USER data/` |
+| `podman compose: command not found` | Compose 需要外部后端 | 安装 `podman-compose`（pip）或 `docker-compose` |
+| 提示 short name 有歧义 | 镜像没写 registry 前缀 | 镜像写成全限定名（本仓库已处理） |
+| 3000 端口监听失败 | 端口被占用 | 用 `ss -ltnp \| grep 3000` 检查 |
+| Browserless 里 Chrome 崩、报 `/dev/shm` 太小 | rootless `/dev/shm` 受宿主机约束 | 已设 `shm_size: 2gb`；仍不够则降并发或调宿主机 `/dev/shm` |
+| 运行约 60 秒后画面定格 | Browserless v1 `CONNECTION_TIMEOUT` | `compose.yaml` 已设 `CONNECTION_TIMEOUT: -1` |
+| 宿主机重启后服务没起来 | rootless `restart` 不跨宿主机重启 | 安装 `gametest-compose.service`（systemd user unit） |
