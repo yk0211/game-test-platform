@@ -193,7 +193,6 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
     <section id="config" class="stack">
       <div class="section-head">
         <h2>运行配置</h2>
-        <span class="muted">总窗口上限 10</span>
       </div>
 
       <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
