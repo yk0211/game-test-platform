@@ -285,7 +285,7 @@ async function finishTest() {
         :class="networkMode === 'weak' ? 'btn--active' : 'btn--secondary'"
         :disabled="!active || networkBusy"
         :aria-pressed="networkMode === 'weak'"
-        title="极低速、高延迟、50% 丢包"
+        title="极低速、高延迟、周期性断流"
         @click="setNetwork('weak')"
       >弱网</button>
       <button

@@ -87,6 +87,36 @@ podman compose exec web sh        # shell into web container
 
 > Rebuilding with `podman compose up -d --build web` restarts the Browserless containers too, which disconnects active CDP sessions. Finish or stop any running test before rebuilding.
 
+## Migrate to another Linux host (image export/import)
+
+Move the three pre-built container images to another machine without copying source or building/pulling images there. **Both steps use the same archive** — replace the file name with the one actually generated.
+
+On the source host (has the built images) — export:
+
+```bash
+sh deploy/export-images.sh
+# writes gametest-migration-<timestamp>.tar.gz to the project root
+```
+
+On the target host (only the archive is needed — the import script is bundled inside) — import:
+
+```bash
+# 1) extract the import script from the archive
+tar -xzf gametest-migration-20261204-171434.tar.gz ./import-images.sh
+# 2) run it (it auto-switches to the bundled latest script)
+sh import-images.sh gametest-migration-20261204-171434.tar.gz
+```
+
+Notes:
+
+- Archive includes: web / browserless / rustfs images, `compose.yaml`, `.env.example`, the actual image names used, and `import-images.sh`. No source tree needed on the target.
+- `deploy/` and `data/` are created **next to the archive**; set `TARGET_DIR=path` to place them elsewhere.
+- Secrets are generated on the target (the admin password is printed and saved to `deploy/.generated-admin-password`). An existing `.env` is never overwritten.
+- Business data `data/` is excluded by default; use `INCLUDE_DATA=1 sh deploy/export-images.sh` to include it.
+- Historical recordings live in the `rustfs_data` named volume — not in the archive; migrate it separately.
+- The import script strips the `build` section and pins the web image name for `podman-compose 1.0.6` compatibility.
+- If `sudo`/`su` leaves a stale `XDG_RUNTIME_DIR` (`... is not owned by the current user`), the script fixes it automatically; as a fallback use `sudo env -u XDG_RUNTIME_DIR sh deploy/export-images.sh`.
+
 ## Usage flow
 
 1. **Add a game** on the home page: paste the URL of the game under test (Cocos 2.x/3.x or plain H5; must be anonymously reachable).

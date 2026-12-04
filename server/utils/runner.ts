@@ -1,6 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type Page, type CDPSession } from 'playwright-core'
 import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
+import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame } from './frame-cache'
 import { bus, eventTopic, statusTopic, takeoverTopic, takeoverResultTopic } from './bus'
@@ -45,6 +46,8 @@ async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Sessio
     userAgent: device.descriptor.userAgent,
   })
   await context.addInitScript({ content: COCOS_BRIDGE_SOURCE })
+  // 网络守卫：包装 WebSocket，使“断线”能关闭已建立的长连接（CDP offline 拦不住存量连接）
+  await context.addInitScript({ content: NET_GUARD_SOURCE })
   const page = await context.newPage()
   const cdp = await context.newCDPSession(page)
   // 双保险：connectOverCDP 下 newContext 的模拟参数偶发不生效，显式用 CDP 再锁一次真实视口
@@ -57,6 +60,8 @@ async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Sessio
     mobile: device.descriptor.isMobile,
     screenOrientation: { type: 'portraitPrimary', angle: 0 },
   })
+  // Network 域必须先启用，emulateNetworkConditions 才能稳定作用于 HTTP/WebSocket 请求
+  await cdp.send('Network.enable')
   await cdp.send('Network.emulateNetworkConditions', {
     offline: device.network.offline,
     downloadThroughput: device.network.downloadThroughput,
@@ -99,6 +104,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   const topic = takeoverTopic(run.id, deviceIdx)
   const vp = device.descriptor.viewport
   let currentLandscape = false
+  let lastGoodUrl: string | null = null
   let rotateQueue: Promise<void> = Promise.resolve()
 
   /**
@@ -153,10 +159,138 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }
 
   // 页面导航/跨进程跳转会重置 CDP 覆盖；重新套用最近一次旋转状态。
+  // 同时记录最后一个正常页面，供断网后从 Chrome 错误页恢复。
   const onNavigate = (frame: any) => {
-    if (currentLandscape && frame === session.page.mainFrame()) void enqueueRotation(true)
+    if (frame !== session.page.mainFrame()) return
+    const url = frame.url()
+    if (url && !url.startsWith('chrome-error://') && url !== 'about:blank') lastGoodUrl = url
+    if (currentLandscape) void enqueueRotation(true)
+    // 注入脚本在新文档里重新执行、默认未阻断；断线态导航后立即恢复守卫。
+    // 用 queueNetworkReapply 串到网络队列后，避免与进行中的切换互相覆盖。
+    if (currentNetworkMode === 'offline') queueNetworkReapply()
   }
   session.page.on('framenavigated', onNavigate)
+
+  type NetworkMode = 'normal' | 'weak' | 'offline'
+  let currentNetworkMode: NetworkMode = 'normal'
+  let networkQueue: Promise<void> = Promise.resolve()
+  let weakGlitchTimer: ReturnType<typeof setInterval> | null = null
+
+  function conditionsFor(mode: NetworkMode) {
+    const net = device.network
+    if (mode === 'offline') {
+      return { offline: true, downloadThroughput: -1, uploadThroughput: -1, latency: 0 }
+    }
+    if (mode === 'weak') {
+      // 8kbps / 4kbps / 800ms；不用 packetLoss 字段（不同 Chrome 版本支持不一致），
+      // 改为下面的周期性极低吞吐脉冲来模拟“大量丢包”。
+      return { offline: false, downloadThroughput: 1000, uploadThroughput: 500, latency: 800 }
+    }
+    return {
+      offline: net.offline,
+      downloadThroughput: net.downloadThroughput,
+      uploadThroughput: net.uploadThroughput,
+      latency: net.latency,
+    }
+  }
+
+  function stopWeakGlitch() {
+    if (weakGlitchTimer) { clearInterval(weakGlitchTimer); weakGlitchTimer = null }
+  }
+
+  /**
+   * 弱网时每 3.5s 施加一次 600ms 的极低吞吐脉冲（保持 offline:false），
+   * 让 WebSocket 游戏也明显卡顿。刻意不使用 offline:true：那会让 Chrome 判定真正断网，
+   * 直接跳到 ERR_INTERNET_DISCONNECTED 错误页，且恢复后无法自动回到游戏。
+   */
+  function startWeakGlitch() {
+    stopWeakGlitch()
+    weakGlitchTimer = setInterval(() => {
+      if (currentNetworkMode !== 'weak') return
+      void session.cdp.send('Network.emulateNetworkConditions', {
+        offline: false, downloadThroughput: 1, uploadThroughput: 1, latency: 2000,
+      })
+        .catch(() => {})
+        .then(() => {
+          setTimeout(() => {
+            if (currentNetworkMode !== 'weak') return
+            void session.cdp.send('Network.emulateNetworkConditions', conditionsFor('weak')).catch(() => {})
+          }, 600)
+        })
+    }, 3500)
+  }
+
+  /**
+   * 对所有 frame 施加网络守卫状态。CDP 的 offline 只拦新请求，
+   * 已经建立的 WebSocket 必须靠注入脚本主动 close，否则游戏仍能收消息。
+   * 页面导航后注入脚本会重置为未阻断，故 framenavigated 时也需重新施加。
+   */
+  async function applyNetGuard(mode: NetworkMode) {
+    const blocked = mode === 'offline'
+    await Promise.allSettled(session.page.frames().map(frame => frame.evaluate((b: boolean) => {
+      const guard = (window as any).__GT_NET__
+      if (!guard) return 0
+      return b ? guard.offline() : guard.online()
+    }, blocked)))
+  }
+
+  /** 从错误页恢复：断线后必重载，弱网后仅在确实停在错误页时重载 */
+  async function recoverFromErrorPage(force: boolean) {
+    if (!lastGoodUrl) return
+    try {
+      let needReload = force
+      if (!needReload) {
+        const url = session.page.url()
+        needReload = url.startsWith('chrome-error://')
+        if (!needReload) {
+          const r = await session.cdp.send('Runtime.evaluate', {
+            expression: 'location.href', returnByValue: true,
+          }) as { result?: { value?: string } }
+          needReload = !!r.result?.value?.startsWith('chrome-error://')
+        }
+      }
+      if (needReload) {
+        await session.page.goto(lastGoodUrl, { waitUntil: 'domcontentloaded', timeout: 20000 })
+      }
+    } catch { /* 页面状态异常时忽略，避免影响回执 */ }
+  }
+
+  async function applyNetworkMode(mode: NetworkMode) {
+    const previousMode = currentNetworkMode
+    currentNetworkMode = mode
+    stopWeakGlitch()
+    // 弱网时禁用缓存，避免资源命中本地缓存后完全看不出网络限制。
+    await session.cdp.send('Network.setCacheDisabled', { cacheDisabled: mode === 'weak' }).catch(() => {})
+    await session.cdp.send('Network.emulateNetworkConditions', conditionsFor(mode))
+    await applyNetGuard(mode)
+    if (mode === 'weak') startWeakGlitch()
+    // 断网/极端弱网可能让 Chrome 停在 ERR_INTERNET_DISCONNECTED 错误页；
+    // 网络恢复不会自动重试导航，需主动回到最后一个正常页面。
+    if (mode === 'normal' && previousMode !== 'normal') {
+      void recoverFromErrorPage(previousMode === 'offline')
+    }
+  }
+
+  /** 导航后重新施加当前网络守卫，排在网络队列末尾避免竞态 */
+  function queueNetworkReapply() {
+    networkQueue = networkQueue.catch(() => {}).then(() => applyNetGuard(currentNetworkMode)).catch(() => {})
+  }
+
+  function enqueueNetworkMode(mode: NetworkMode, requestId?: string) {
+    const task = networkQueue.catch(() => {}).then(() => applyNetworkMode(mode))
+      .then(() => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), { requestId, ok: true })
+      })
+      .catch((err: unknown) => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), {
+          requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+    networkQueue = task
+    return task
+  }
 
   const handler = (msg: WsClientMessage) => {
     if (msg.type !== 'takeover') return
@@ -165,22 +299,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
       return
     }
     if (msg.action === 'network' && msg.mode) {
-      const net = device.network
-      const conditions = msg.mode === 'offline'
-        ? { offline: true, downloadThroughput: -1, uploadThroughput: -1, latency: 0 }
-        : msg.mode === 'weak'
-          ? { offline: false, downloadThroughput: 1000, uploadThroughput: 500, latency: 800, packetLoss: 50 }
-          : { offline: net.offline, downloadThroughput: net.downloadThroughput, uploadThroughput: net.uploadThroughput, latency: net.latency }
-      const requestId = msg.requestId
-      void session.cdp.send('Network.emulateNetworkConditions', conditions).then(() => {
-        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), { requestId, ok: true })
-      }).catch((err: unknown) => {
-        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), {
-          requestId,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      })
+      void enqueueNetworkMode(msg.mode, msg.requestId)
       return
     }
     if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
@@ -208,6 +327,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   return () => {
     bus.off(topic, handler as any)
     session.page.off('framenavigated', onNavigate)
+    stopWeakGlitch()
   }
 }
 

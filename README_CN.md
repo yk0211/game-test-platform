@@ -87,6 +87,36 @@ podman compose exec web sh        # 进容器排查
 
 > 执行 `podman compose up -d --build web` 重建会连带重启 Browserless 容器，断开活跃 CDP 会话。重建前请先结束或停止正在跑的测试。
 
+## 迁移到其它 Linux 服务器（镜像导出/导入）
+
+不传源码、目标机不编译也不联网拉镜像，直接把已构建好的三个容器镜像搬过去。**两个步骤要用同一个压缩包**，把下面的文件名换成实际生成的即可。
+
+源机（已部署、能构建镜像的机器）导出：
+
+```bash
+sh deploy/export-images.sh
+# 输出到项目根目录：gametest-migration-<时间戳>.tar.gz
+```
+
+目标机（只需这一个压缩包，导入脚本已打进包里）导入：
+
+```bash
+# 1) 从包里取出导入脚本
+tar -xzf gametest-migration-20261204-171434.tar.gz ./import-images.sh
+# 2) 执行导入（会自动切换到包内最新脚本）
+sh import-images.sh gametest-migration-20261204-171434.tar.gz
+```
+
+要点：
+
+- 包内含：web / browserless / rustfs 三个镜像、`compose.yaml`、`.env.example`、实际镜像名记录和 `import-images.sh`。目标机没有项目源码也能跑。
+- 部署目录在**迁移包所在目录**下创建 `deploy/` 和 `data/`；可用 `TARGET_DIR=路径` 指定别处。
+- `.env` 密钥在目标机自动生成（admin 密码会打印到屏幕并存到 `deploy/.generated-admin-password`）；已有 `.env` 不会被覆盖。
+- 业务数据 `data/` 默认不打包，需要时用 `INCLUDE_DATA=1 sh deploy/export-images.sh`。
+- 历史录屏在 `rustfs_data` 命名卷里，不在包内，需单独迁移。
+- 导入脚本会自动去掉 compose 的 `build` 段并固定 web 镜像名，以兼容 `podman-compose 1.0.6`（避免重新构建或短名解析失败）。
+- 若用 `sudo`/`su` 切换用户遇到 `XDG_RUNTIME_DIR ... is not owned by the current user`，脚本会自动修正；仍失败时可用 `sudo env -u XDG_RUNTIME_DIR sh deploy/export-images.sh`。
+
 ## 使用流程
 
 1. 在首页**新增游戏**：填被测游戏 URL（Cocos 2.x/3.x 或普通 H5 均可，需可匿名访问）。
