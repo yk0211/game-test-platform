@@ -1,7 +1,6 @@
 import PQueue from 'p-queue'
-import { getRun, saveRun, newId, getCases } from './store'
+import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser } from './store'
 import { executeDeviceRun } from './runner'
-import { getDevices } from './store'
 import type { CreateRunInput, RunRecord, DeviceRun } from '#shared/types'
 
 /**
@@ -20,7 +19,8 @@ function resolveInstances(raw: number | undefined): number {
 
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
 export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
-  const devices = getDevices()
+  // 只从当前账号自己的设备预设里选，防止跨账号引用设备 ID
+  const devices = getDevicesForUser(ownerId)
   const selected = input.deviceIds
     .map(id => devices.find(d => d.id === id))
     .filter((d): d is NonNullable<typeof d> => !!d)
@@ -76,7 +76,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
 
   // 单设备硬超时：防止某个 CDP 调用永久挂起，拖住整个 run 不汇总。
   // 但含 manual（人工接管）步骤的用例，时间由用户掌控，不能设超时——否则长时间手工测试会被掐断。
-  const testCase = getCases().find(c => c.id === input.caseId)
+  const testCase = getCasesForUser(ownerId).find(c => c.id === input.caseId)
   const hasManual = !!testCase && /(^|\n)\s*-\s*manual\b/.test(testCase.yaml)
   const DEVICE_HARD_TIMEOUT = 5 * 60_000
   const guarded = tasks.map((task, idx) => {

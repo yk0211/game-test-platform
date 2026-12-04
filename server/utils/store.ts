@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Game, DeviceProfile, TestCase, RunRecord, User } from '#shared/types'
@@ -51,9 +51,45 @@ export const saveGames = (v: Game[]) => writeJSON('games.json', v)
 
 export const getDevices = () => readJSON<DeviceProfile[]>('devices.json', [])
 export const saveDevices = (v: DeviceProfile[]) => writeJSON('devices.json', v)
+/** 设备预设也按账号归属；读取全量时补齐旧数据的 ownerId */
+export function getDevicesAll(): DeviceProfile[] {
+  const all = getDevices()
+  if (migrateOwners(all)) saveDevices(all)
+  return all
+}
+export const getDevicesForUser = (ownerId: string): DeviceProfile[] =>
+  getDevicesAll().filter(d => d.ownerId === ownerId)
 
 export const getCases = () => readJSON<TestCase[]>('cases.json', [])
 export const saveCases = (v: TestCase[]) => writeJSON('cases.json', v)
+
+/**
+ * 游戏/用例按账号归属。旧数据没有 ownerId，首次读取时统一归到 admin，
+ * 避免升级后所有人的配置都消失。
+ */
+function migrateOwners<T extends { ownerId?: string }>(items: T[]): boolean {
+  const adminId = getUsers().find(u => u.role === 'admin')?.id
+  if (!adminId) return false
+  let changed = false
+  for (const item of items) {
+    if (!item.ownerId) { item.ownerId = adminId; changed = true }
+  }
+  return changed
+}
+
+/** 返回全量配置（已补齐旧数据归属），写接口修改后必须 saveGames/saveCases 全量保存 */
+export function getGamesAll(): Game[] {
+  const all = getGames()
+  if (migrateOwners(all)) saveGames(all)
+  return all
+}
+export function getCasesAll(): TestCase[] {
+  const all = getCases()
+  if (migrateOwners(all)) saveCases(all)
+  return all
+}
+export const getGamesForUser = (ownerId: string): Game[] => getGamesAll().filter(g => g.ownerId === ownerId)
+export const getCasesForUser = (ownerId: string): TestCase[] => getCasesAll().filter(c => c.ownerId === ownerId)
 
 // ---------- 运行记录 ----------
 /**
@@ -67,6 +103,12 @@ const runCache = new Map<string, RunRecord>()
 export function saveRun(run: RunRecord): void {
   runCache.set(run.id, run)
   writeJSON(join('runs', run.ownerId, `${run.id}.json`), run)
+}
+
+/** 删除某账号名下的运行记录（级联删除游戏时使用） */
+export function deleteRun(id: string, ownerId: string): void {
+  runCache.delete(id)
+  try { unlinkSync(join(dataDir(), 'runs', ownerId, `${id}.json`)) } catch { /* 文件不存在忽略 */ }
 }
 
 /**

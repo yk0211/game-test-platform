@@ -35,7 +35,6 @@ async function submit() {
   <div class="login-page">
     <form class="login-card" @submit.prevent="submit">
       <h1>游戏多设备测试平台</h1>
-      <p class="sub">请登录后使用</p>
 
       <div class="field">
         <label for="login-user">账号</label>

@@ -7,7 +7,7 @@ export type GameEngine = 'cocos2' | 'cocos3' | 'other'
 export type RunStatus = 'queued' | 'running' | 'done' | 'failed' | 'interrupted'
 export type DeviceStatus = 'pending' | 'running' | 'ok' | 'failed'
 
-/** 用户角色：admin 可管理成员与公共配置，member 只读配置、只跑自己的用例 */
+/** 用户角色：admin 可管理成员；游戏/用例按账号归属，各自只能管理自己的配置 */
 export type UserRole = 'admin' | 'member'
 
 /** 账号（落盘 data/users.json） */
@@ -28,9 +28,10 @@ export interface UserPublic {
   createdAt: number
 }
 
-/** 游戏配置 */
+/** 游戏配置（按账号归属；旧数据首次读取时补为 admin 的 ownerId） */
 export interface Game {
   id: string
+  ownerId?: string
   name: string
   url: string
   engine: GameEngine
@@ -58,9 +59,10 @@ export interface NetworkPreset {
 /** 设备类别（用于预设库分类展示） */
 export type DeviceCategory = 'phone' | 'pad'
 
-/** 设备画像 */
+/** 设备画像（按账号归属；每个账号拥有自己的一套设备预设） */
 export interface DeviceProfile {
   id: string
+  ownerId?: string
   name: string
   descriptor: DeviceDescriptor
   network: NetworkPreset
@@ -72,6 +74,7 @@ export interface DeviceProfile {
 /** 测试用例（脚本 DSL 为 YAML 字符串） */
 export interface TestCase {
   id: string
+  ownerId?: string
   gameId: string
   name: string
   yaml: string
@@ -144,10 +147,16 @@ export type WsClientMessage =
       type: 'takeover'
       runId: string
       deviceIdx: number
-      action: 'tap' | 'key' | 'swipe'
+      action: 'tap' | 'key' | 'swipe' | 'rotate' | 'network'
       x?: number; y?: number; key?: string
       /** swipe 起点/终点（CSS 视口坐标） */
       fromX?: number; fromY?: number; toX?: number; toY?: number
+      /** rotate：是否横屏（交换设备预设视口的宽高） */
+      landscape?: boolean
+      /** network：网络模式，normal 恢复预设、weak 弱网、offline 断网 */
+      mode?: 'normal' | 'weak' | 'offline'
+      /** 网络切换 / 旋转请求 ID，用于匹配服务端执行回执 */
+      requestId?: string
     }
   /** 用户手动结束某台设备的测试（配合 DSL manual 步骤，时间由用户掌控） */
   | { type: 'finish'; runId: string; deviceIdx: number }
@@ -156,4 +165,5 @@ export type WsClientMessage =
 export type WsServerMessage =
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
+  | { type: 'takeover_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string }
   | { type: 'subscribed'; runId: string; deviceIdx: number }

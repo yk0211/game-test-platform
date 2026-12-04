@@ -2,9 +2,10 @@ import { chromium, type Browser, type BrowserContext, type Page, type CDPSession
 import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { FrameRecorder } from './recorder'
-import { bus, eventTopic, statusTopic, takeoverTopic } from './bus'
+import { broadcastFrame } from './frame-cache'
+import { bus, eventTopic, statusTopic, takeoverTopic, takeoverResultTopic } from './bus'
 import { waitFinish } from './finish-signal'
-import { getGames, getDevices, getCases, getRun, saveRun } from './store'
+import { getGamesForUser, getCasesForUser, getRun, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
 import type { DeviceProfile, DeviceRun, RunEvent, RunRecord, WsClientMessage } from '#shared/types'
 
@@ -50,8 +51,11 @@ async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Sessio
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: device.descriptor.viewport.width,
     height: device.descriptor.viewport.height,
+    screenWidth: device.descriptor.viewport.width,
+    screenHeight: device.descriptor.viewport.height,
     deviceScaleFactor: device.descriptor.deviceScaleFactor,
     mobile: device.descriptor.isMobile,
+    screenOrientation: { type: 'portraitPrimary', angle: 0 },
   })
   await cdp.send('Network.emulateNetworkConditions', {
     offline: device.network.offline,
@@ -86,11 +90,99 @@ function attachCollectors(run: RunRecord, dr: DeviceRun, deviceIdx: number, page
   })
 }
 
-/** 挂载人工接管：监听 WS 指令并转成 touch/key 操作 */
-function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, deviceHasTouch: boolean): () => void {
+/**
+ * 挂载人工接管：监听 WS 指令并转成 touch/key/rotate/network 操作。
+ * rotate/network 直接改本设备的 CDP 会话，不影响其它窗口。
+ */
+function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, device: DeviceProfile): () => void {
+  const deviceHasTouch = device.descriptor.hasTouch
   const topic = takeoverTopic(run.id, deviceIdx)
+  const vp = device.descriptor.viewport
+  let currentLandscape = false
+  let rotateQueue: Promise<void> = Promise.resolve()
+
+  /**
+   * 旋转窗口时同时设置 CDP 屏幕方向和视口，并主动通知页面重算布局。
+   * 只交换 width/height 时，部分游戏只监听 orientationchange，画面仍保持旧的竖屏布局；
+   * 另外抓一帧立刻广播，避免设备墙停留在旋转前的末帧。
+   */
+  async function applyRotation(landscape: boolean) {
+    const width = landscape ? vp.height : vp.width
+    const height = landscape ? vp.width : vp.height
+    await session.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
+      screenWidth: width,
+      screenHeight: height,
+      deviceScaleFactor: device.descriptor.deviceScaleFactor,
+      mobile: device.descriptor.isMobile,
+      screenOrientation: {
+        type: landscape ? 'landscapePrimary' : 'portraitPrimary',
+        angle: landscape ? 90 : 0,
+      },
+    })
+    currentLandscape = landscape
+    // iframe 内的游戏也要收到 resize/orientationchange；单个 frame 失效不影响整次旋转。
+    await Promise.allSettled(session.page.frames().map(frame => frame.evaluate(() => {
+      window.dispatchEvent(new Event('resize'))
+      window.dispatchEvent(new Event('orientationchange'))
+      ;(window.screen.orientation as any)?.dispatchEvent?.(new Event('change'))
+    })))
+    try {
+      const shot = await session.cdp.send('Page.captureScreenshot', {
+        format: 'jpeg', quality: 65, fromSurface: true, captureBeyondViewport: false,
+      }) as { data?: string }
+      if (shot.data) broadcastFrame(run.id, deviceIdx, Buffer.from(shot.data, 'base64'))
+    } catch { /* 末帧刷新失败不影响 CDP 视口已生效 */ }
+  }
+
+  function enqueueRotation(landscape: boolean, requestId?: string) {
+    const task = rotateQueue.catch(() => {}).then(() => applyRotation(landscape))
+      .then(() => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), { requestId, ok: true })
+      })
+      .catch((err: unknown) => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), {
+          requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+    rotateQueue = task
+    return task
+  }
+
+  // 页面导航/跨进程跳转会重置 CDP 覆盖；重新套用最近一次旋转状态。
+  const onNavigate = (frame: any) => {
+    if (currentLandscape && frame === session.page.mainFrame()) void enqueueRotation(true)
+  }
+  session.page.on('framenavigated', onNavigate)
+
   const handler = (msg: WsClientMessage) => {
     if (msg.type !== 'takeover') return
+    if (msg.action === 'rotate') {
+      void enqueueRotation(!!msg.landscape, msg.requestId)
+      return
+    }
+    if (msg.action === 'network' && msg.mode) {
+      const net = device.network
+      const conditions = msg.mode === 'offline'
+        ? { offline: true, downloadThroughput: -1, uploadThroughput: -1, latency: 0 }
+        : msg.mode === 'weak'
+          ? { offline: false, downloadThroughput: 1000, uploadThroughput: 500, latency: 800, packetLoss: 50 }
+          : { offline: net.offline, downloadThroughput: net.downloadThroughput, uploadThroughput: net.uploadThroughput, latency: net.latency }
+      const requestId = msg.requestId
+      void session.cdp.send('Network.emulateNetworkConditions', conditions).then(() => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), { requestId, ok: true })
+      }).catch((err: unknown) => {
+        if (requestId) bus.emit(takeoverResultTopic(run.id, deviceIdx), {
+          requestId,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      })
+      return
+    }
     if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
       tapAt(session.page, deviceHasTouch, msg.x, msg.y).catch(() => {})
     } else if (msg.action === 'swipe'
@@ -113,7 +205,10 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     }
   }
   bus.on(topic, handler as any)
-  return () => bus.off(topic, handler as any)
+  return () => {
+    bus.off(topic, handler as any)
+    session.page.off('framenavigated', onNavigate)
+  }
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
@@ -352,11 +447,11 @@ async function runStep(
     }
     case 'manual': {
       // 人工接管阶段：时间完全由用户掌控，不受用例顶层 timeout 约束。
-      // runner 在这里挂起，直到用户在设备墙点「结束测试」（WS finish → publishFinish）。
+      // runner 在这里挂起，直到用户在设备墙点「结束」（WS finish → publishFinish）。
       const prompt = typeof arg === 'string' ? arg : arg?.prompt
       emitEvent(run, dr, deviceIdx, {
         ts: Date.now(), level: 'info', type: 'manual',
-        text: prompt || '进入人工接管：请在设备墙操作游戏，完成后点「结束测试」',
+        text: prompt || '进入人工接管：请在设备墙操作游戏，完成后点「结束」',
       })
       await waitFinish(run.id, deviceIdx)
       emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'manual', text: '人工测试已结束，继续后续步骤' })
@@ -443,13 +538,13 @@ export async function executeDeviceRun(
   let watchdog: ReturnType<typeof setInterval> | null = null
 
   try {
-    const game = getGames().find(g => g.id === run.gameId)
-    const testCase = getCases().find(c => c.id === run.caseId)
+    const game = getGamesForUser(run.ownerId).find(g => g.id === run.gameId)
+    const testCase = getCasesForUser(run.ownerId).find(c => c.id === run.caseId)
     if (!game || !testCase) throw new Error('游戏或用例不存在')
 
     session = await openSession(device, deviceIdx)
     recorder = new FrameRecorder(runId, deviceIdx, (e) => emitEvent(run, dr, deviceIdx, e), !!cfg.recordingEnabled)
-    detachTakeover = attachTakeover(run, session, deviceIdx, device.descriptor.hasTouch)
+    detachTakeover = attachTakeover(run, session, deviceIdx, device)
 
     // screencast：一路给设备墙，一路给录屏，逐帧 Ack
     // 看门狗：页面导航/跨进程跳转/渲染卡顿时 CDP 会停止发帧，且不会自动恢复。

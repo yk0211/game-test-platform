@@ -11,6 +11,20 @@ export function useLiveStream(runId: Ref<string>, deviceIdx: Ref<number>) {
   const connected = ref(false)
   let ws: WebSocket | null = null
   let url: string | null = null
+  const pendingTakeovers = new Map<string, {
+    resolve: () => void
+    reject: (err: Error) => void
+    timer: ReturnType<typeof setTimeout>
+  }>()
+
+  function settleTakeover(requestId: string, error?: string) {
+    const pending = pendingTakeovers.get(requestId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pendingTakeovers.delete(requestId)
+    if (error) pending.reject(new Error(error))
+    else pending.resolve()
+  }
 
   /** 把位图画到 canvas（实时帧与静态兜底图共用） */
   function paint(bmp: ImageBitmap) {
@@ -61,6 +75,7 @@ export function useLiveStream(runId: Ref<string>, deviceIdx: Ref<number>) {
           const msg = JSON.parse(ev.data)
           if (msg.type === 'event') events.value.push(msg.event as RunEvent)
           if (msg.type === 'status') status.value = msg.status as DeviceStatus
+          if (msg.type === 'takeover_result') settleTakeover(msg.requestId, msg.ok ? undefined : (msg.error || '网络切换失败'))
         } catch { /* 忽略非 JSON 控制消息 */ }
       } else {
         drawFrame(ev.data as Blob)
@@ -78,12 +93,60 @@ export function useLiveStream(runId: Ref<string>, deviceIdx: Ref<number>) {
     ws = null
     url = null
     connected.value = false
+    for (const requestId of [...pendingTakeovers.keys()]) settleTakeover(requestId, '连接已断开')
+  }
+
+  /** 等待本路 WS 建连：批量操作可能在某一路尚未 OPEN 时触发，避免首窗口消息被静默丢弃 */
+  function waitForConnection(timeoutMs = 3000): Promise<void> {
+    if (ws && ws.readyState === WebSocket.OPEN) return Promise.resolve()
+    return new Promise<void>((resolve, reject) => {
+      const poll = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          clearInterval(poll); clearTimeout(timer); resolve()
+        }
+      }, 50)
+      const timer = setTimeout(() => {
+        clearInterval(poll)
+        reject(new Error('画面未连接，请稍候'))
+      }, timeoutMs)
+    })
+  }
+
+  /** 发送需要 CDP 执行回执的接管指令，成功后调用方才更新 UI 状态 */
+  async function sendAcknowledged(payload: {
+    action: 'network' | 'rotate'
+    mode?: 'normal' | 'weak' | 'offline'
+    landscape?: boolean
+  }, timeoutMessage: string): Promise<void> {
+    await waitForConnection()
+    if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('画面未连接，请稍候')
+    const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => settleTakeover(requestId, timeoutMessage), 5000)
+      pendingTakeovers.set(requestId, { resolve, reject, timer })
+      ws!.send(JSON.stringify({
+        type: 'takeover', runId: runId.value, deviceIdx: deviceIdx.value,
+        ...payload, requestId,
+      }))
+    })
+  }
+
+  /** 切换设备网络并等待服务端 CDP 执行回执 */
+  function sendNetwork(mode: 'normal' | 'weak' | 'offline'): Promise<void> {
+    return sendAcknowledged({ action: 'network', mode }, '网络切换超时')
+  }
+
+  /** 旋转设备窗口并等待服务端 CDP 执行回执 */
+  function sendRotate(landscape: boolean): Promise<void> {
+    return sendAcknowledged({ action: 'rotate', landscape }, '旋转超时')
   }
 
   function sendTakeover(payload: {
-    action: 'tap' | 'key' | 'swipe'
+    action: 'tap' | 'key' | 'swipe' | 'rotate' | 'network'
     x?: number; y?: number; key?: string
     fromX?: number; fromY?: number; toX?: number; toY?: number
+    landscape?: boolean
+    mode?: 'normal' | 'weak' | 'offline'
   }) {
     ws?.send(JSON.stringify({ type: 'takeover', runId: runId.value, deviceIdx: deviceIdx.value, ...payload }))
   }
@@ -105,7 +168,7 @@ export function useLiveStream(runId: Ref<string>, deviceIdx: Ref<number>) {
   onUnmounted(disconnect)
   watch([runId, deviceIdx], connect)
 
-  return { canvas, events, status, connected, sendTakeover, finish, connect, disconnect, drawStill }
+  return { canvas, events, status, connected, sendTakeover, sendNetwork, sendRotate, finish, connect, disconnect, drawStill }
 }
 
 /**

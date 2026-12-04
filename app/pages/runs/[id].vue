@@ -9,8 +9,9 @@ const { data: run, refresh } = await useFetch<RunRecord>(`/api/runs/${id.value}`
 const tab = ref<'wall' | 'report'>('wall')
 const finishingAll = ref(false)
 const toast = ref('')
+const wall = ref<{ batchRotate: () => Promise<void>; batchBusy: boolean } | null>(null)
 
-/** 多开时不用逐窗口点「结束测试」，一次给所有仍在运行的窗口发结束信号 */
+/** 多开时不用逐窗口点「结束」，一次给所有仍在运行的窗口发结束信号 */
 async function finishAll() {
   if (finishingAll.value) return
   finishingAll.value = true
@@ -47,6 +48,12 @@ onUnmounted(() => clearInterval(timer))
         </div>
         <button
           v-if="run.status === 'running'"
+          class="btn btn--secondary"
+          :disabled="finishingAll || wall?.batchBusy"
+          @click="wall?.batchRotate()"
+        >{{ wall?.batchBusy ? '旋转中…' : '全部旋转' }}</button>
+        <button
+          v-if="run.status === 'running'"
           class="btn btn--danger"
           :disabled="finishingAll"
           @click="finishAll"
@@ -59,6 +66,7 @@ onUnmounted(() => clearInterval(timer))
     <!-- 用 v-show 而非 v-if：切换 tab 时保持设备墙挂载，WS 订阅与 canvas 最后一帧不丢失，
          避免切回后因实时帧流不重放历史帧而黑屏 -->
     <DeviceWall
+      ref="wall"
       v-show="tab === 'wall'"
       :run-id="run.id"
       :devices="run.devices"

@@ -40,7 +40,7 @@
   --ok: #2f7d32;
   --stage: #f0f2ee;
   --container: 1280px;
-  --nav: 64px;
+  --nav: 72px;
 
   /* 工具界面不使用营销页的一屏一节：字号收敛到控制台密度，仍是同一套字阶 */
   --t-h1: clamp(28px, 2.2vw, 36px);
@@ -50,7 +50,7 @@
   --t-card: 16px;
 }
 
-html { color-scheme: light; }
+html { color-scheme: light; scrollbar-gutter: stable; }
 
 body {
   background: var(--bg);
@@ -67,6 +67,7 @@ a {
 a:hover { color: var(--accent); }
 
 .muted, .hint { color: var(--muted); font-size: 13px; }
+.hint--error { color: var(--danger); font-weight: 500; }
 .mono { font-family: var(--font-mono); }
 .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .spread { justify-content: space-between; }
@@ -94,10 +95,45 @@ a:hover { color: var(--accent); }
   .app-main.container { padding-top: calc(var(--nav) + 24px); }
 }
 
-.nav__logo { font-size: 17px; gap: 10px; }
-.nav__logo .mark--initial { width: 26px; height: 26px; font-size: 14px; background: var(--accent); color: var(--accent-ink); }
-.nav__links { justify-content: center; }
-.nav__link { font-size: 14px; }
+.nav__logo { font-size: 18px; gap: 10px; line-height: 1; }
+.nav__logo .mark--initial { width: 28px; height: 28px; font-size: 15px; background: var(--accent); color: var(--accent-ink); }
+/* 导航链接相对整个导航栏居中，避免随窗口宽度变化时与 Logo 的间距漂移 */
+@media (min-width: 1024px) {
+  .nav__bar { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 0; }
+  .nav__logo { justify-self: start; }
+  .nav__links { justify-self: center; }
+  .nav__actions { justify-self: end; }
+}
+.nav__links { justify-content: center; gap: 4px; }
+/* 导航入口撑满栏高，文字始终沿 72px 导航栏垂直居中；选中下划线贴栏底，层级更稳定 */
+.nav__link {
+  height: 100%;
+  padding: 0 16px;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: .01em;
+  color: var(--muted);
+  border-radius: 0;
+  transition: color var(--dur) var(--ease), background-color var(--dur) var(--ease);
+}
+.nav__link:hover { color: var(--ink); background: color-mix(in oklab, var(--ink) 3%, transparent); }
+.nav__link[aria-current="page"] { color: var(--ink); font-weight: 600; }
+.nav__link::before, .nav__link[aria-current="page"]::after {
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 2px 2px 0 0;
+}
+.nav__link[aria-current="page"]::after { background: var(--accent); }
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .nav__link { padding-inline: 10px; }
+  .nav__link::before, .nav__link[aria-current="page"]::after { left: 10px; right: 10px; }
+}
+@media (max-width: 1023px) {
+  .nav.is-open .nav__link { height: 56px; padding: 0; color: var(--ink); }
+}
 .nav__user { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
 .nav__toggle { color: var(--ink); }
 .nav__toggle svg { width: 18px; height: 18px; }
@@ -164,6 +200,8 @@ html[data-buttons="pill"] .btn--secondary { background: color-mix(in oklab, var(
 html[data-buttons="pill"] .btn--secondary:hover { background: color-mix(in oklab, var(--ink) 32%, var(--bg)); border-color: color-mix(in oklab, var(--ink) 45%, transparent); }
 .btn--danger { background: var(--danger); color: var(--danger-ink); }
 .btn--danger:hover { background: color-mix(in oklab, var(--danger) 84%, var(--ink)); }
+/* 弱网/断线等生效中的切换按钮：橄榄绿描边，和未激活的次级按钮区分 */
+.btn--active { background: color-mix(in oklab, var(--accent) 12%, var(--surface)); color: var(--accent); border-color: var(--accent); }
 .btn--block { width: 100%; }
 .btn--sm { height: 34px; padding-inline: 14px; font-size: 13px; }
 .btn:disabled { opacity: .45; cursor: not-allowed; transform: none !important; }
@@ -257,15 +295,23 @@ td.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-num
 @media (max-width: 1023px) { .step-grid { grid-template-columns: 1fr; } }
 
 /* ---------------------------------------------------------------- 设备选择器 */
-.device-picker { position: relative; }
-.picker-label { display: block; margin-bottom: 8px; color: var(--muted); font-size: 13px; font-weight: 500; }
+/* 清空按钮不占标题行高度，否则设备卡片标签与输入框会比游戏/用例低 12px */
+.step-grid .card--device .card__head { position: relative; }
+.step-grid .card--device .card__head > .btn {
+  position: absolute; top: 50%; right: 0; transform: translateY(-50%);
+}
+.device-picker { position: relative; display: grid; gap: 8px; min-width: 0; }
+/* 与 .field > label 完全同款：间距交给 device-picker 的 grid gap 统一控制 */
+.picker-label { display: block; margin: 0; color: var(--muted); font-size: 13px; font-weight: 500; }
+/* 与 .field select 同款盒模型：44px 高 / 10px 12px 内边距 / 同边框圆角 */
 .device-input {
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  min-height: 48px; padding: 8px 10px; background: var(--stage);
+  min-height: 44px; padding: 10px 12px; background: var(--stage);
   border: 1px solid var(--line-strong); border-radius: var(--r-sm); cursor: text;
 }
-.device-input:focus-within { border-color: var(--action); box-shadow: 0 0 0 1px var(--action); }
-.device-search { flex: 1 1 180px; min-width: 120px; width: auto; min-height: 36px; padding: 2px 4px; border: 0; background: transparent; box-shadow: none !important; }
+.device-input:focus-within { border-color: var(--action); box-shadow: 0 0 0 1px var(--action), 0 0 0 4px color-mix(in oklab, var(--action) 18%, transparent); }
+/* 内部输入框只占内容区高度，文字基线与 select 一致；外框负责视觉尺寸 */
+.device-search { flex: 1 1 auto; min-width: 0; width: auto; height: 22px; min-height: 22px; padding: 0; border: 0; background: transparent; font: 400 15px/22px var(--font-text); box-shadow: none !important; }
 .device-search:focus { box-shadow: none !important; }
 .device-search:focus-visible { outline: 2px solid var(--action); outline-offset: 2px; }
 .device-tag {
@@ -336,8 +382,7 @@ td.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-num
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
   border-top: 2px solid var(--accent);
 }
-.login-card h1 { font-size: 24px; margin: 0; }
-.login-card .sub { color: var(--muted); font-size: 14px; margin: 8px 0 28px; }
+.login-card h1 { font-size: 24px; margin: 0 0 28px; text-align: center; }
 .login-card .field { margin-bottom: 16px; }
 .login-card .btn { margin-top: 8px; }
 
@@ -347,7 +392,7 @@ td.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-num
   .card { padding: 18px; }
   .btn, .btn--block { width: 100%; }
   .btn--sm { min-height: 44px; }
-  .device-search { min-height: 44px; }
+  /* 设备框本身 44px 且整框可点，内部搜索框不需要再撑到 44px，否则三张卡片高度不齐 */
   .tabs { width: 100%; }
   .tab { flex: 1; }
 }

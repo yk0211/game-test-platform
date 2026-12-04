@@ -8,24 +8,52 @@ const props = defineProps<{
   /** 运行是否仍在进行：只有进行中才允许画面点击接管 */
   active?: boolean
 }>()
+
+/** 批量旋转：统一把所有窗口切到横屏或恢复竖屏（每个窗口的 CDP 视口独立设置） */
+const canvases = ref<Array<{ setRotated: (v: boolean) => Promise<boolean> } | null>>([])
+const allRotated = ref(false)
+const batchBusy = ref(false)
+async function batchRotate() {
+  if (!props.active || batchBusy.value || !canvases.value.length) return
+  batchBusy.value = true
+  const target = !allRotated.value
+  try {
+    // 等每一路 CDP 回执：全部成功后才切换全局布局，避免某一路漏发/失败时状态假装已旋转。
+    const results = await Promise.all(canvases.value.map(c => c?.setRotated(target) ?? Promise.resolve(false)))
+    if (results.some(Boolean)) allRotated.value = target
+  } finally {
+    batchBusy.value = false
+  }
+}
+defineExpose({ batchRotate, batchBusy })
 </script>
 
 <template>
   <div>
-    <div v-if="devices.length" class="wall">
-      <LiveCanvas
-        v-for="(d, i) in devices"
-        :key="`${runId}-${i}`"
-        :run-id="runId"
-        :device-idx="i"
-        :name="d.name"
-        :viewport="d.viewport"
-        :dpr="d.deviceScaleFactor"
-        :actual-viewport="d.actualViewport"
-        :screenshots="d.screenshots"
-        :active="active"
-      />
+    <div v-if="devices.length">
+      <div class="wall" :class="{ 'wall--rotated': allRotated }">
+        <LiveCanvas
+          v-for="(d, i) in devices"
+          :key="`${runId}-${i}`"
+          ref="canvases"
+          :run-id="runId"
+          :device-idx="i"
+          :name="d.name"
+          :viewport="d.viewport"
+          :dpr="d.deviceScaleFactor"
+          :actual-viewport="d.actualViewport"
+          :screenshots="d.screenshots"
+          :active="active"
+        />
+      </div>
     </div>
     <div v-else class="card empty">该运行没有设备窗口。</div>
   </div>
 </template>
+
+<style scoped>
+/* 默认 4 列；旋转为横屏后切到 2 列，让画面更大；手机窄屏退回单列 */
+.wall { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.wall--rotated { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 900px) { .wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+</style>

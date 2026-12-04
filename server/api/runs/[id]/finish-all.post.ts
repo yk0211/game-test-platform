@@ -2,7 +2,7 @@
  * 一键结束该 run 下所有仍在运行的窗口。
  *
  * 每个窗口（DeviceRun）都有独立的 manual 步骤与结束信号，必须逐个 publishFinish。
- * 走 HTTP 直达同一 Nitro 进程的全局 bus，与单设备「结束测试」的兜底通道一致，
+ * 走 HTTP 直达同一 Nitro 进程的全局 bus，与单设备「结束」的兜底通道一致，
  * 不受前端 WebSocket 连接状态影响。
  */
 import { getRun } from '../../../utils/store'

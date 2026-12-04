@@ -2,7 +2,7 @@ import { bus, finishTopic } from './bus'
 
 /**
  * 用户手动结束信号。带"提前到达"缓存：
- * 用户点「结束测试」可能早于 runner 执行到 manual 步骤，
+ * 用户点「结束」可能早于 runner 执行到 manual 步骤，
  * 这里先记一笔，manual 步骤开始时会消费掉缓存，避免丢信号导致永远等待。
  */
 /** 同样挂 globalThis，避免 WS chunk 与 runner chunk 各持一份 pending */

@@ -1,6 +1,6 @@
 import { parse as parseYaml } from 'yaml'
 import type { TestCase } from '#shared/types'
-import { requireAdmin } from '../../utils/auth'
+import { requireUser } from '../../utils/auth'
 
 const DEFAULT_YAML = `name: 冒烟用例
 timeout: 240s
@@ -14,14 +14,17 @@ steps:
   # 截图/录屏改为在设备墙手动点击，不再由 DSL 自动截图
   - wait: 1500ms
   - collectPerf: { duration: 10s }
-  # 人工接管：运行在此暂停，操作完游戏后在设备墙点「结束测试」继续（时间由你掌控，无超时）
-  - manual: 请操作游戏，完成后点「结束测试」
+  # 人工接管：运行在此暂停，操作完游戏后在设备墙点「结束」继续（时间由你掌控，无超时）
+  - manual: 请操作游戏，完成后点「结束」
 `
 
 export default defineEventHandler(async (event) => {
-  requireAdmin(event)
+  const user = requireUser(event)
   const body = await readBody<Partial<TestCase>>(event)
   if (!body.gameId || !body.name) throw createError({ statusCode: 400, statusMessage: 'gameId 和 name 必填' })
+  if (!getGamesForUser(user.id).some(g => g.id === body.gameId)) {
+    throw createError({ statusCode: 404, statusMessage: '游戏不存在' })
+  }
 
   const yaml = body.yaml || DEFAULT_YAML
   try {
@@ -32,12 +35,13 @@ export default defineEventHandler(async (event) => {
 
   const testCase: TestCase = {
     id: newId('case'),
+    ownerId: user.id,
     gameId: body.gameId,
     name: body.name,
     yaml,
     createdAt: Date.now(),
   }
-  const cases = getCases()
+  const cases = getCasesAll()
   cases.push(testCase)
   saveCases(cases)
   return testCase

@@ -2,6 +2,7 @@ import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPubl
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRun } from '../../utils/store'
+import { takeoverResultTopic } from '../../utils/bus'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
 function userOf(peer: any): UserPublic | null {
@@ -99,6 +100,12 @@ export default defineWebSocketHandler({
       // 3. 状态：JSON
       on(peer, statusTopic(msg.runId), (payload: { runId: string; status: DeviceStatus }) => {
         peer.send(JSON.stringify({ type: 'status', runId: msg.runId, deviceIdx: msg.deviceIdx, status: payload.status } as WsServerMessage))
+      })
+      // 4. 接管执行回执：网络切换成功后更新 UI，失败时保留原状态
+      on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string }) => {
+        peer.send(JSON.stringify({
+          type: 'takeover_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
+        } as WsServerMessage))
       })
       peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
       return

@@ -17,7 +17,6 @@ const selectedDeviceIds = ref<string[]>([])
 const instances = ref(4)
 const submitting = ref(false)
 const toast = ref('')
-
 const totalInstances = computed(() => selectedDeviceIds.value.length * instances.value)
 const overLimit = computed(() => totalInstances.value > 10)
 const selectedGameName = computed(() => games.value?.find(g => g.id === selectedGameId.value)?.name || '未选择')
@@ -227,7 +226,7 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
           </div>
         </div>
 
-        <div class="card card--rail" :class="{ 'card--raised': deviceDropdownOpen }">
+        <div class="card card--rail card--device" :class="{ 'card--raised': deviceDropdownOpen }">
           <div class="card__head">
             <h2>3 · 设备</h2>
             <button class="btn btn--secondary btn--sm" :disabled="!selectedDeviceIds.length" @click="clearSelectedDevices">清空</button>
@@ -275,14 +274,17 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
 
       <div class="card card--rail">
         <div class="card__head">
-          <h2>独立窗口</h2>
-          <span class="muted mono">{{ selectedDeviceIds.length }} × {{ instances }} = {{ totalInstances }}</span>
+          <h2>4 · 独立窗口</h2>
         </div>
-        <div class="row">
-          <label for="inst">每设备窗口数</label>
-          <input id="inst" v-model.number="instances" type="number" min="1" max="10" style="max-width:100px" />
-          <span class="hint" :style="overLimit ? 'color:var(--danger)' : ''">
-            每个窗口都是独立浏览器会话（独立进程 / Cookie / 存储），互不干扰。
+        <div class="row" style="align-items: flex-end">
+          <div class="field" style="max-width: 100px">
+            <label for="inst">每设备窗口数</label>
+            <input id="inst" v-model.number="instances" type="number" min="1" max="10" />
+          </div>
+          <span class="hint" :class="{ 'hint--error': overLimit }" style="padding-bottom: 12px">
+            {{ overLimit
+              ? `当前共 ${totalInstances} 个窗口，超过上限 10，请减少设备数或每设备窗口数`
+              : '每台设备 1–10 个窗口，总窗口数上限 10' }}
           </span>
         </div>
         <div class="card__foot">

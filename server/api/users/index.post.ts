@@ -2,6 +2,7 @@
 import { requireAdmin } from '../../utils/auth'
 import { getUsers, saveUsers, newId } from '../../utils/store'
 import { hashPassword, toPublic } from '../../utils/auth'
+import { ensureDevicesForUser } from '../../utils/seed-devices'
 import { randomBytes } from 'node:crypto'
 import type { User, UserRole } from '#shared/types'
 
@@ -27,5 +28,7 @@ export default defineEventHandler(async (event) => {
   }
   users.push(user)
   saveUsers(users)
+  // 新账号自动获得一套独立设备预设，无需重启或手工初始化
+  ensureDevicesForUser(user.id)
   return toPublic(user)
 })

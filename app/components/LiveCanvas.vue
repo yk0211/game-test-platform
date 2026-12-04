@@ -15,7 +15,7 @@ const props = defineProps<{
 
 const runId = computed(() => props.runId)
 const deviceIdx = computed(() => props.deviceIdx)
-const { canvas, status, connected, sendTakeover, finish, drawStill } = useLiveStream(runId, deviceIdx)
+const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, finish, drawStill } = useLiveStream(runId, deviceIdx)
 
 /** 挂载即用最后一张已落盘截图垫底（多为设备墙手动捕获）；实时帧/回放末帧随后覆盖 */
 onMounted(() => {
@@ -30,13 +30,50 @@ const busy = ref(false)
 /** 等比适配：canvas 宽度铺满格子，高度按比例自适应 */
 const canvasStyle = { width: '100%', height: 'auto' }
 
+/** 横屏旋转：只改本窗口 CDP 视口；坐标换算与尺寸展示同步交换宽高 */
+const rotated = ref(false)
+const networkMode = ref<'normal' | 'weak' | 'offline'>('normal')
+const networkBusy = ref(false)
+
+/** 每次都重新下发旋转指令：避免 UI 与 CDP 会话状态不一致时漏掉某个窗口 */
+async function setRotated(value: boolean): Promise<boolean> {
+  if (!props.active) { notify('运行已结束，无法旋转'); return false }
+  try {
+    await sendRotate(value)
+    rotated.value = value
+    notify(value ? '已旋转为横屏' : '已恢复竖屏')
+    return true
+  } catch (err: any) {
+    notify(`旋转失败：${err?.message || '未知错误'}`)
+    return false
+  }
+}
+defineExpose({ setRotated })
+
+async function setNetwork(mode: 'normal' | 'weak' | 'offline') {
+  if (!props.active) { notify('运行已结束，无法切换网络'); return }
+  if (networkBusy.value || networkMode.value === mode) return
+  networkBusy.value = true
+  try {
+    await sendNetwork(mode)
+    networkMode.value = mode
+    notify(mode === 'normal' ? '网络已恢复' : mode === 'weak' ? '已切换弱网' : '已模拟断网')
+  } catch (err: any) {
+    notify(`网络切换失败：${err?.message || '未知错误'}`)
+  } finally {
+    networkBusy.value = false
+  }
+}
+
 const sizeLabel = computed(() => {
   if (!props.viewport) return '尺寸未记录（旧运行）'
-  return `${props.viewport.width}×${props.viewport.height} @${props.dpr ?? 1}x`
+  const w = rotated.value ? props.viewport.height : props.viewport.width
+  const h = rotated.value ? props.viewport.width : props.viewport.height
+  return `${w}×${h} @${props.dpr ?? 1}x`
 })
 
 const mismatch = computed(() => {
-  if (!props.viewport || !props.actualViewport) return false
+  if (rotated.value || !props.viewport || !props.actualViewport) return false
   return props.actualViewport.width !== props.viewport.width
     || props.actualViewport.height !== props.viewport.height
 })
@@ -147,9 +184,12 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
   const rx = (clientX - rect.left) / rect.width
   const ry = (clientY - rect.top) / rect.height
   // Playwright 用 CSS 像素；screencast 帧像素可能含 DPR，故以视口尺寸为换算基准
+  // 横屏时视口宽高已交换，点击坐标也要跟着交换，否则触摸落点会偏移
+  const w = props.viewport ? (rotated.value ? props.viewport.height : props.viewport.width) : el.width
+  const h = props.viewport ? (rotated.value ? props.viewport.width : props.viewport.height) : el.height
   return {
-    x: Math.round(rx * (props.viewport?.width || el.width)),
-    y: Math.round(ry * (props.viewport?.height || el.height)),
+    x: Math.round(rx * w),
+    y: Math.round(ry * h),
   }
 }
 
@@ -224,7 +264,7 @@ async function finishTest() {
       <input v-model="keyInput" class="grow" placeholder="按键或文本，如 Enter / hello" :disabled="!active" @keyup.enter="sendKey" />
       <button class="btn btn--secondary btn--sm" :disabled="!active" @click="sendKey">发送</button>
     </div>
-    <div class="tile__controls">
+    <div class="tile__controls tile__controls--actions">
       <button class="btn btn--secondary btn--sm" :disabled="busy" @click="captureScreenshot">截图</button>
       <button
         class="btn btn--sm"
@@ -232,8 +272,41 @@ async function finishTest() {
         :disabled="busy"
         @click="toggleRecording"
       >{{ recording ? '停止录屏' : '录屏' }}</button>
-      <button v-if="active" class="btn btn--danger btn--sm" @click="finishTest">结束测试</button>
+      <button
+        class="btn btn--sm"
+        :class="networkMode === 'normal' ? 'btn--active' : 'btn--secondary'"
+        :disabled="!active || networkBusy"
+        :aria-pressed="networkMode === 'normal'"
+        title="恢复正常网络"
+        @click="setNetwork('normal')"
+      >正常</button>
+      <button
+        class="btn btn--sm"
+        :class="networkMode === 'weak' ? 'btn--active' : 'btn--secondary'"
+        :disabled="!active || networkBusy"
+        :aria-pressed="networkMode === 'weak'"
+        title="极低速、高延迟、50% 丢包"
+        @click="setNetwork('weak')"
+      >弱网</button>
+      <button
+        class="btn btn--sm"
+        :class="networkMode === 'offline' ? 'btn--active' : 'btn--secondary'"
+        :disabled="!active || networkBusy"
+        :aria-pressed="networkMode === 'offline'"
+        title="完全离线，不发网络请求"
+        @click="setNetwork('offline')"
+      >断线</button>
+      <button v-if="active" class="btn btn--danger btn--sm" @click="finishTest">结束</button>
     </div>
     <div v-if="toast" class="tile__tip">{{ toast }}</div>
   </div>
 </template>
+
+<style scoped>
+.tile__controls--actions { flex-wrap: nowrap; gap: 4px; }
+.tile__controls--actions .btn { width: auto; padding-inline: 8px; font-size: 12px; }
+@media (max-width: 360px) {
+  .tile__controls--actions { gap: 2px; }
+  .tile__controls--actions .btn { padding-inline: 6px; font-size: 11px; }
+}
+</style>

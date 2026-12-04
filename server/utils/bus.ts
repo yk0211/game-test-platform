@@ -24,5 +24,7 @@ export const eventTopic = (runId: string) => `event:${runId}`
 export const statusTopic = (runId: string) => `status:${runId}`
 /** 接管指令通道：takeover:<runId>:<deviceIdx> */
 export const takeoverTopic = (runId: string, deviceIdx: number) => `takeover:${runId}:${deviceIdx}`
+/** 接管执行回执通道：takeover-result:<runId>:<deviceIdx> */
+export const takeoverResultTopic = (runId: string, deviceIdx: number) => `takeover-result:${runId}:${deviceIdx}`
 /** 用户手动结束信号通道：finish:<runId>:<deviceIdx>（DSL manual 步骤等待它） */
 export const finishTopic = (runId: string, deviceIdx: number) => `finish:${runId}:${deviceIdx}`

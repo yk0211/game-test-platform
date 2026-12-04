@@ -1,5 +1,5 @@
 /**
- * 手动结束兜底通道：前端点「结束测试」时，除 WS 外再走一次普通 HTTP。
+ * 手动结束兜底通道：前端点「结束」时，除 WS 外再走一次普通 HTTP。
  *
  * 为什么要兜底：finish 原本只走 WebSocket，一旦 WS 连接异常/重连中，
  * 信号就发不出去，runner 会永远卡在 DSL 的 manual 步骤（run 一直 running）。

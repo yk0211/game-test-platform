@@ -1,36 +1,24 @@
-import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
-
-/** 删除游戏，并级联删除其用例与运行记录（getGames 等由 Nitro 自动导入） */
-import { requireAdmin } from '../../utils/auth'
+/** 删除当前账号的游戏，并级联删除该账号名下它的用例与运行记录 */
+import { requireUser } from '../../utils/auth'
 
 export default defineEventHandler(async (event) => {
-  requireAdmin(event)
+  const user = requireUser(event)
   const id = getRouterParam(event, 'id')
   if (!id) throw createError({ statusCode: 400, statusMessage: '缺少游戏 id' })
 
-  const games = getGames()
-  const idx = games.findIndex(g => g.id === id)
+  const games = getGamesAll()
+  const idx = games.findIndex(g => g.id === id && g.ownerId === user.id)
   if (idx < 0) throw createError({ statusCode: 404, statusMessage: '游戏不存在' })
 
-  // 用例：按 gameId 过滤
-  const cases = getCases()
-  const remainCases = cases.filter(c => c.gameId !== id)
+  // 用例：只删当前账号名下、属于该游戏的
+  const cases = getCasesAll()
+  const remainCases = cases.filter(c => !(c.gameId === id && c.ownerId === user.id))
   if (remainCases.length !== cases.length) saveCases(remainCases)
 
-  // 运行记录：删除该游戏的 runs/<id>.json
-  try {
-    const runsDir = join((process.env.DATA_DIR || join(process.cwd(), 'data')), 'runs')
-    if (existsSync(runsDir)) {
-      for (const f of readdirSync(runsDir).filter(f => f.endsWith('.json'))) {
-        const p = join(runsDir, f)
-        try {
-          const run = JSON.parse(readFileSync(p, 'utf8'))
-          if (run.gameId === id) unlinkSync(p)
-        } catch { /* 跳过损坏文件 */ }
-      }
-    }
-  } catch { /* 运行记录删除失败不影响主流程 */ }
+  // 运行记录：只删当前账号名下、使用该游戏的
+  for (const run of listRuns(user.id)) {
+    if (run.gameId === id) deleteRun(run.id, user.id)
+  }
 
   games.splice(idx, 1)
   saveGames(games)
