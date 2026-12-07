@@ -114,7 +114,8 @@ Notes:
 - Secrets are generated on the target (the admin password is printed and saved to `deploy/.generated-admin-password`). An existing `.env` is never overwritten.
 - Business data `data/` is excluded by default; use `INCLUDE_DATA=1 sh deploy/export-images.sh` to include it.
 - Historical recordings live in the `rustfs_data` named volume — not in the archive; migrate it separately.
-- The import script strips the `build` section and pins the web image name for `podman-compose 1.0.6` compatibility.
+- The import script strips the `build` section and pins the web image name for `podman-compose 1.0.6` compatibility, and removes old containers before recreating them (this compose version otherwise reuses stale, misconfigured containers).
+- Each image is exported to its own tar (`web.tar` / `browserless.tar` / `rustfs.tar`) — never combined into one `images.tar`. An early version bundled all three into one archive; after `podman load` every tag pointed at the same image, so browserless/rustfs containers actually ran the web app (symptom: CDP handshake timeout, RustFS port 9000 connection refused). Import verifies that the three image IDs differ and refuses a tainted package.
 - If `sudo`/`su` leaves a stale `XDG_RUNTIME_DIR` (`... is not owned by the current user`), the script fixes it automatically; as a fallback use `sudo env -u XDG_RUNTIME_DIR sh deploy/export-images.sh`.
 
 ## Usage flow

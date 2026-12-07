@@ -10,6 +10,9 @@ name: gametest-mvp
 
 services:
   web:
+    # 显式 tag：构建后固定打这个名字，导出脚本才能按名 save；
+    # 同时保留 build 字段，现有 `up -d --build` 流程不变（镜像已存在时 up 直接用它）。
+    image: ${WEB_IMAGE:-gametest-web:latest}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -77,14 +80,22 @@ services:
   rustfs:
     image: docker.io/rustfs/rustfs:${RUSTFS_VERSION}   # 写全限定名，避免 Podman 短名歧义提示
     restart: unless-stopped
+    # rustfs 1.0.0 镜像默认以非 root 用户 UID 10001 运行，而 rootless Podman 的
+    # named volume 属主是宿主机当前用户（映射为容器内 root），10001 写不进去 →
+    # "Permission denied (os error 13)" 瞬间退出。以容器内 root 运行（rootless 下
+    # 即宿主机当前用户）权限自然匹配。生产非 rootless 环境可改回 10001 并 chown 卷。
+    user: "0:0"
+    # 单节点必须把数据目录作为位置参数传入；RUSTFS_VOLUMES 是多节点 URL 列表变量，不能当本地路径用。
+    command: ["/data"]
     environment:
-      RUSTFS_VOLUMES: /data/rustfs0
       RUSTFS_ADDRESS: 0.0.0.0:9000
       RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
       RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY}
-      RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
-    volumes: [rustfs_data:/data/rustfs0]               # named volume，无 SELinux 权限问题
+      RUSTFS_OBS_LOGGER_LEVEL: error
+      RUSTFS_OBS_LOG_DIRECTORY: /data/logs             # 日志写到可写的数据卷，避免默认 /logs 权限拒绝
+    volumes: [rustfs_data:/data]                       # named volume，无 SELinux 权限问题
     healthcheck: { test: ["CMD", "curl", "-fsS", "http://localhost:9000/health"] }
     cpus: "2"
     mem_limit: 2g

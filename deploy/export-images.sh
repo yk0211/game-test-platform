@@ -160,10 +160,15 @@ done
 TMP=$(mktemp -d "${TMPDIR}/gametest-migration.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
-echo "导出镜像到 images.tar …"
-# WEB_TAGS 可能含多个 tag，此处需要按参数展开（镜像名不含空格）
-# shellcheck disable=SC2086
-$ENGINE save -o "$TMP/images.tar" $WEB_TAGS "$BROWSERLESS_IMAGE" "$RUSTFS_IMAGE"
+echo "分别导出镜像（每个镜像一个 tar）…"
+# 关键：绝不能把多个镜像 save 到同一个 tar。
+# 实测 podman save -o images.tar <web tags> <browserless> <rustfs> 后，
+# 目标机 load 会把所有 tag 串到同一个 image ID（都是 web 镜像），
+# 导致 browserless/rustfs 容器实际跑 web 应用：CDP 握手超时、rustfs 9000 拒连。
+# web 只导出一个 tag，其余别名在导入端用 podman tag 补齐。
+$ENGINE save -o "$TMP/web.tar" "$first_web"
+$ENGINE save -o "$TMP/browserless.tar" "$BROWSERLESS_IMAGE"
+$ENGINE save -o "$TMP/rustfs.tar" "$RUSTFS_IMAGE"
 
 cp "$DEPLOY/compose.yaml" "$TMP/compose.yaml"
 cp "$DEPLOY/.env.example" "$TMP/.env.example"
@@ -194,8 +199,10 @@ fi
   echo "  $RUSTFS_IMAGE           (rustfs)"
   echo
   echo "文件清单:"
-  echo "  images.tar    三个镜像"
-  echo "  compose.yaml  服务编排"
+  echo "  web.tar            web 镜像"
+  echo "  browserless.tar    browserless 镜像"
+  echo "  rustfs.tar         rustfs 镜像"
+  echo "  compose.yaml       服务编排"
   echo "  .env.example         环境变量模板"
   echo "  runtime-images.env   实际镜像名（导入时会覆盖模板默认值）"
   echo "  import-images.sh     导入脚本（目标机自动切换到此版本，无需另传）"

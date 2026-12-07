@@ -115,6 +115,8 @@ sh import-images.sh gametest-migration-20261204-171434.tar.gz
 - 业务数据 `data/` 默认不打包，需要时用 `INCLUDE_DATA=1 sh deploy/export-images.sh`。
 - 历史录屏在 `rustfs_data` 命名卷里，不在包内，需单独迁移。
 - 导入脚本会自动去掉 compose 的 `build` 段并固定 web 镜像名，以兼容 `podman-compose 1.0.6`（避免重新构建或短名解析失败）。
+- 导入脚本会先删除旧容器再重建，避免 `podman-compose 1.0.6` 复用配置错误的旧容器。
+- 三个镜像**各自单独存成一个 tar**（`web.tar` / `browserless.tar` / `rustfs.tar`），不要合并导出：早期版本把三个镜像存进一个 `images.tar`，`podman load` 后所有 tag 会串到同一镜像，导致 browserless/rustfs 容器实际跑 web 应用（表现为 CDP 握手超时、RustFS 9000 拒连）。导入时会自动校验三个镜像 ID 不同，串味则报错要求重新导出。
 - 若用 `sudo`/`su` 切换用户遇到 `XDG_RUNTIME_DIR ... is not owned by the current user`，脚本会自动修正；仍失败时可用 `sudo env -u XDG_RUNTIME_DIR sh deploy/export-images.sh`。
 
 ## 使用流程

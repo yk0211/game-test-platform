@@ -12,6 +12,7 @@ usage() {
 默认在「迁移包所在目录」下创建 deploy/ 和 data/，无需预先建好项目目录
 导入后自动移除 compose 中的 build 段（目标机没有源码/Dockerfile，只用已导入镜像）
 导入后固定 web 镜像名（podman-compose 对 ${VAR:-default} 插值支持不完整）
+启动前强制删除旧容器并重建（避免 podman-compose 复用配置错误的旧容器）
 迁移包内含 import-images.sh；若当前用的是旧脚本，会自动切换到包内版本执行
 目标机只需这一个包 + 任意一份脚本，无需再单独更新脚本文件
 已有的 compose.yaml 会先备份为 compose.yaml.bak.<时间戳>
@@ -156,15 +157,33 @@ trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 
 echo "解包迁移包 …"
 tar xzf "$PKG" -C "$TMP"
-for f in images.tar compose.yaml .env.example; do
+# 新包：三个镜像各自一个 tar；旧包：单个 images.tar（兼容，但需事后校验 ID）
+NEW_LAYOUT=1
+if [ -f "$TMP/web.tar" ] && [ -f "$TMP/browserless.tar" ] && [ -f "$TMP/rustfs.tar" ]; then
+  NEW_LAYOUT=1
+elif [ -f "$TMP/images.tar" ]; then
+  NEW_LAYOUT=0
+fi
+for f in compose.yaml .env.example; do
   [ -f "$TMP/$f" ] || { echo "错误：迁移包缺少 $f" >&2; exit 1; }
 done
+if [ "$NEW_LAYOUT" = 1 ]; then
+  echo "迁移包布局：每个镜像独立 tar（推荐）"
+else
+  echo "迁移包布局：单 images.tar（旧版，load 后需校验镜像 ID）"
+fi
 # 旧包可能没有 runtime-images.env，用空文件兜底
 [ -f "$TMP/runtime-images.env" ] || : > "$TMP/runtime-images.env"
 [ -f "$TMP/MANIFEST.txt" ] && cat "$TMP/MANIFEST.txt"
 
 echo "导入镜像 …"
-$ENGINE load -i "$TMP/images.tar"
+if [ "$NEW_LAYOUT" = 1 ]; then
+  $ENGINE load -i "$TMP/web.tar"
+  $ENGINE load -i "$TMP/browserless.tar"
+  $ENGINE load -i "$TMP/rustfs.tar"
+else
+  $ENGINE load -i "$TMP/images.tar"
+fi
 
 if [ -f "$DEPLOY/compose.yaml" ] && [ "${KEEP_COMPOSE:-0}" != "1" ]; then
   BAK="$DEPLOY/compose.yaml.bak.$(date +%Y%m%d-%H%M%S)"
@@ -306,6 +325,25 @@ for cand in "$WEB_CAND" "${WEB_CAND#localhost/}" "localhost/gametest-web:latest"
 done
 [ -n "$WEB_SRC" ] || WEB_SRC="localhost/gametest-web:latest"
 
+# 校验三个镜像的 ID 必须互不相同。旧版单 tar 会把所有 tag 串到同一个 image，
+# 导致 browserless/rustfs 容器跑成 web 应用（CDP 握手超时、rustfs 9000 拒连）。
+BL_IMAGE=$(grep '^BROWSERLESS_IMAGE=' "$TMP/runtime-images.env" | head -n 1 | cut -d= -f2- || true)
+RS_VER=$(grep '^RUSTFS_VERSION=' "$TMP/runtime-images.env" | head -n 1 | cut -d= -f2- || true)
+[ -n "$BL_IMAGE" ] || BL_IMAGE=$(grep '^BROWSERLESS_IMAGE=' "$DEPLOY/.env.example" | head -n 1 | cut -d= -f2- || true)
+[ -n "$RS_VER" ] || RS_VER=$(grep '^RUSTFS_VERSION=' "$DEPLOY/.env.example" | head -n 1 | cut -d= -f2- || true)
+[ -n "$RS_VER" ] || RS_VER=1.0.0
+RS_IMAGE="docker.io/rustfs/rustfs:$RS_VER"
+image_id() { $ENGINE image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+WEB_ID=$(image_id "$WEB_SRC")
+BL_ID=$(image_id "$BL_IMAGE")
+RS_ID=$(image_id "$RS_IMAGE")
+if { [ -n "$WEB_ID" ] && [ "$WEB_ID" = "$BL_ID" ]; } || { [ -n "$WEB_ID" ] && [ "$WEB_ID" = "$RS_ID" ]; }; then
+  echo "错误：镜像 tag 串味！web / browserless / rustfs 指向同一个 image（$WEB_ID）。" >&2
+  echo "  请改用新版 export-images.sh 重新导出（每个镜像单独存 tar）后重新导入。" >&2
+  exit 1
+fi
+echo "镜像 ID 校验通过：web=${WEB_ID:-?} browserless=${BL_ID:-?} rustfs=${RS_ID:-?}"
+
 # ① 写死 compose 里的 image（避开 ${VAR:-default} 插值）
 FIXED_COMPOSE="$DEPLOY/compose.yaml.fixed.$$"
 awk -v img="$WEB_SRC" '
@@ -326,6 +364,17 @@ done
 echo "web 镜像：$WEB_SRC；已固定 image 并补充别名 ${PROJECT}_web"
 
 echo "启动服务（使用已导入镜像，不重新构建）…"
+# 关键：先删除旧容器再 up。
+# podman-compose 1.0.6 在同名容器已存在时不会因配置变化而重建，会直接复用旧容器。
+# 若旧容器是用损坏的 compose（如 strip_build 早期 bug）或旧脚本创建的，其 command/ports
+# 会错误地固化成 web 的 "node .output/server/index.mjs" 与 3000/tcp，
+# 表现为 browserless/rustfs 容器跑成 web 服务：CDP 握手超时、rustfs 9000 ECONNREFUSED。
+# 只有 down + 强制清理残留后用当前 compose 重新 create，command/ports/network 才会正确。
+$COMPOSE -f "$DEPLOY/compose.yaml" down 2>/dev/null || true
+# 兜底：down 可能因容器状态异常漏删，强制清理仍存在的同 project 容器
+for cid in $($ENGINE ps -aq --filter "name=${PROJECT}_" 2>/dev/null || true); do
+  $ENGINE rm -f "$cid" >/dev/null 2>&1 || true
+done
 $COMPOSE -f "$DEPLOY/compose.yaml" up -d
 
 echo "当前状态："
