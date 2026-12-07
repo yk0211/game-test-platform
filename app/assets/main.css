@@ -258,7 +258,7 @@ td.mono, .num { font-family: var(--font-mono); font-variant-numeric: tabular-num
 @media (max-width: 767px) { .stat-row { grid-template-columns: 1fr; } .stat { padding: 16px 20px; } }
 
 .tabs { display: inline-flex; gap: 4px; padding: 4px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); }
-.tab { height: 34px; padding: 0 18px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font-size: 13px; cursor: pointer; }
+.tab { display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 18px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font-size: 13px; line-height: 1; text-decoration: none; cursor: pointer; }
 .tab:hover { color: var(--ink); }
 .tab[aria-selected="true"], .tab.active { background: var(--accent); color: var(--accent-ink); font-weight: 500; }
 

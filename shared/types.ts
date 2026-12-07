@@ -105,6 +105,8 @@ export interface DeviceRun {
   actualViewport?: { width: number; height: number; dpr: number }
   fpsP5?: number
   videoKey?: string
+  /** 完整 console 日志产物 key（JSONL，落盘 RustFS）；无人观看期间不采集，故可能不存在 */
+  consoleLogKey?: string
   screenshots: string[]
   events: RunEvent[]
   error?: string
@@ -147,8 +149,17 @@ export type WsClientMessage =
       type: 'takeover'
       runId: string
       deviceIdx: number
-      action: 'tap' | 'key' | 'swipe' | 'rotate' | 'network'
+      action: 'tap' | 'key' | 'keyDown' | 'keyUp' | 'keySync' | 'insertText' | 'copy'
+        | 'swipe' | 'rotate' | 'network' | 'capture' | 'dragStart' | 'dragMove' | 'dragEnd'
       x?: number; y?: number; key?: string
+      /** 拖拽触点标识：同一手势的 start/move/end 必须一致，支持多指 */
+      pointerId?: number
+      /** 键盘修饰键状态：服务端据此同步 Shift/Ctrl/Alt/Meta，保证组合键正确 */
+      modifiers?: { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean }
+      /** 键盘自动重复（长按） */
+      repeat?: boolean
+      /** IME 组合输入的最终文本 */
+      text?: string
       /** swipe 起点/终点（CSS 视口坐标） */
       fromX?: number; fromY?: number; toX?: number; toY?: number
       /** rotate：是否横屏（交换设备预设视口的宽高） */
@@ -158,6 +169,9 @@ export type WsClientMessage =
       /** 网络切换 / 旋转请求 ID，用于匹配服务端执行回执 */
       requestId?: string
     }
+  /** 仅订阅 console 日志（不占画面观看名额、不触发实时帧流） */
+  | { type: 'subscribe_logs'; runId: string; deviceIdx: number }
+  | { type: 'unsubscribe_logs'; runId: string; deviceIdx: number }
   /** 用户手动结束某台设备的测试（配合 DSL manual 步骤，时间由用户掌控） */
   | { type: 'finish'; runId: string; deviceIdx: number }
 
@@ -165,5 +179,7 @@ export type WsClientMessage =
 export type WsServerMessage =
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
-  | { type: 'takeover_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string }
+  | { type: 'takeover_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; /** capture 成功时返回落盘的产物 key */ key?: string; /** copy 成功时返回设备内选中的文本 */ text?: string }
   | { type: 'subscribed'; runId: string; deviceIdx: number }
+  /** 订阅日志时先补发环形缓冲里的历史 console，再收实时 event */
+  | { type: 'console_history'; runId: string; deviceIdx: number; events: RunEvent[]; complete: boolean; /** 运行结束后环形缓冲已清空，完整日志从这个产物 key 拉取 */ logKey?: string }

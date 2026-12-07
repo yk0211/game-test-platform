@@ -6,7 +6,16 @@ const route = useRoute()
 const id = computed(() => String(route.params.id))
 const { data: run, refresh } = await useFetch<RunRecord>(`/api/runs/${id.value}`)
 
-const tab = ref<'wall' | 'report'>('wall')
+// logs 是 runs-id 的子路由，旧链接 /runs/:id/logs 由 logs.vue 重定向回 ?view=logs。
+// 这里只为兼容子路由保留出口，正常日志内容已改为页内 LogViewer tab。
+const isLogs = computed(() => String(route.name || '').endsWith('-logs'))
+
+// 兼容 /runs/:id/logs 重定向过来的 ?view=logs，直接落到日志 tab
+const tab = ref<'wall' | 'report' | 'logs'>(route.query.view === 'logs' ? 'logs' : 'wall')
+// 同一路由组件在重定向后会被复用，需监听 query 变化同步 tab
+watch(() => route.query.view, (v) => {
+  if (v === 'logs') tab.value = 'logs'
+}, { immediate: true })
 const finishingAll = ref(false)
 const toast = ref('')
 const wall = ref<{ batchRotate: () => Promise<void>; batchBusy: boolean } | null>(null)
@@ -27,6 +36,8 @@ async function finishAll() {
   }
 }
 const timer = setInterval(async () => {
+  // 日志子路由由 logs.vue 自己管理数据，父组件不必轮询
+  if (isLogs.value) return
   const r = await $fetch<RunRecord>(`/api/runs/${id.value}`).catch(() => null)
   if (r) run.value = r
 }, 2000)
@@ -34,30 +45,33 @@ onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
-  <div v-if="run">
+  <!-- 兼容旧子路由：logs.vue 只做重定向，不渲染内容 -->
+  <NuxtPage v-if="isLogs" />
+  <div v-else-if="run">
     <div class="page-head">
       <div>
         <div class="page-kicker">运行详情</div>
-        <h1>设备墙</h1>
+        <h1>{{ tab === 'logs' ? 'Console 日志' : tab === 'report' ? '运行报告' : '设备墙' }}</h1>
         <p class="mono">{{ run.id }} · <span class="badge" :class="run.status">{{ run.status }}</span> · {{ run.devices.length }} 个窗口</p>
       </div>
       <div class="row">
-        <div class="tabs" role="tablist" aria-label="运行视图">
-          <button class="tab" role="tab" :aria-selected="tab === 'wall'" @click="tab = 'wall'">设备墙</button>
-          <button class="tab" role="tab" :aria-selected="tab === 'report'" @click="tab = 'report'">报告</button>
-        </div>
         <button
-          v-if="run.status === 'running'"
-          class="btn btn--secondary"
-          :disabled="finishingAll || wall?.batchBusy"
-          @click="wall?.batchRotate()"
-        >{{ wall?.batchBusy ? '旋转中…' : '全部旋转' }}</button>
-        <button
-          v-if="run.status === 'running'"
+          v-if="tab === 'wall' && run.status === 'running'"
           class="btn btn--danger"
           :disabled="finishingAll"
           @click="finishAll"
         >{{ finishingAll ? '结束中…' : '结束全部窗口' }}</button>
+        <button
+          v-if="tab === 'wall' && run.status === 'running'"
+          class="btn btn--secondary"
+          :disabled="finishingAll || wall?.batchBusy"
+          @click="wall?.batchRotate()"
+        >{{ wall?.batchBusy ? '旋转中…' : '全部旋转' }}</button>
+        <div class="tabs" role="tablist" aria-label="运行视图">
+          <button class="tab" role="tab" :aria-selected="tab === 'wall'" @click="tab = 'wall'">设备墙</button>
+          <button class="tab" role="tab" :aria-selected="tab === 'report'" @click="tab = 'report'">报告</button>
+          <button class="tab" role="tab" :aria-selected="tab === 'logs'" @click="tab = 'logs'">日志</button>
+        </div>
       </div>
     </div>
 
@@ -73,7 +87,7 @@ onUnmounted(() => clearInterval(timer))
       :active="run.status === 'running'"
     />
     <RunReport v-if="tab === 'report'" :run="run" />
-
-    <div style="margin-top:24px"><NuxtLink to="/runs" class="btn btn--secondary btn--sm">← 运行历史</NuxtLink></div>
+    <!-- 日志作为页内 tab 直接切换，不再跳转独立 URL；用 v-if 切走时断开 WS 订阅 -->
+    <LogViewer v-if="tab === 'logs'" :run-id="run.id" :devices="run.devices" />
   </div>
 </template>

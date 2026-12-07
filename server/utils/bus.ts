@@ -28,3 +28,83 @@ export const takeoverTopic = (runId: string, deviceIdx: number) => `takeover:${r
 export const takeoverResultTopic = (runId: string, deviceIdx: number) => `takeover-result:${runId}:${deviceIdx}`
 /** 用户手动结束信号通道：finish:<runId>:<deviceIdx>（DSL manual 步骤等待它） */
 export const finishTopic = (runId: string, deviceIdx: number) => `finish:${runId}:${deviceIdx}`
+/** 观看者数量变化通道：viewers:<runId>:<deviceIdx>（runner 据此切换帧策略） */
+export const viewerTopic = (runId: string, deviceIdx: number) => `viewers:${runId}:${deviceIdx}`
+/** console 日志查看者数量变化通道：console-viewers:<runId>:<deviceIdx>（runner 据此决定采集日志） */
+export const consoleViewerTopic = (runId: string, deviceIdx: number) => `console-viewers:${runId}:${deviceIdx}`
+
+/**
+ * 每路设备的 WS 订阅者计数。与 bus 同样挂 globalThis，
+ * 确保 WS 路由 chunk 与 runner chunk 读写同一份，不会因为打包分片各算各的。
+ */
+const vg = globalThis as typeof globalThis & { __gameTestViewers?: Map<string, number> }
+if (!vg.__gameTestViewers) vg.__gameTestViewers = new Map()
+const viewerCounts = vg.__gameTestViewers
+const viewerKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
+
+/** 当前观看者数量（0 表示无人查看该路设备） */
+export function viewerCount(runId: string, deviceIdx: number): number {
+  return viewerCounts.get(viewerKey(runId, deviceIdx)) ?? 0
+}
+
+/** 增加订阅者并广播新数量，返回变化后的计数 */
+export function addViewer(runId: string, deviceIdx: number): number {
+  const key = viewerKey(runId, deviceIdx)
+  const count = (viewerCounts.get(key) ?? 0) + 1
+  viewerCounts.set(key, count)
+  bus.emit(viewerTopic(runId, deviceIdx), { runId, deviceIdx, count })
+  return count
+}
+
+/** 减少订阅者并广播新数量，返回变化后的计数（不会小于 0） */
+export function removeViewer(runId: string, deviceIdx: number): number {
+  const key = viewerKey(runId, deviceIdx)
+  const previous = viewerCounts.get(key) ?? 0
+  if (previous === 0) return 0 // 重复退订不广播，避免重置 runner 的空闲计时
+  const count = previous - 1
+  if (count === 0) viewerCounts.delete(key)
+  else viewerCounts.set(key, count)
+  bus.emit(viewerTopic(runId, deviceIdx), { runId, deviceIdx, count })
+  return count
+}
+
+/** 设备运行结束时清理残留计数，防止 peer 未正常 close 造成长期泄漏 */
+export function clearViewers(runId: string, deviceIdx: number): void {
+  viewerCounts.delete(viewerKey(runId, deviceIdx))
+}
+
+/** console 日志查看者计数：与画面观看者分开，日志页不必开实时帧流也能触发日志采集 */
+const cg = globalThis as typeof globalThis & { __gameTestConsoleViewers?: Map<string, number> }
+if (!cg.__gameTestConsoleViewers) cg.__gameTestConsoleViewers = new Map()
+const consoleViewerCounts = cg.__gameTestConsoleViewers
+
+/** 当前日志查看者数量（0 表示该路无人查看日志） */
+export function consoleViewerCount(runId: string, deviceIdx: number): number {
+  return consoleViewerCounts.get(viewerKey(runId, deviceIdx)) ?? 0
+}
+
+/** 增加日志查看者并广播 */
+export function addConsoleViewer(runId: string, deviceIdx: number): number {
+  const key = viewerKey(runId, deviceIdx)
+  const count = (consoleViewerCounts.get(key) ?? 0) + 1
+  consoleViewerCounts.set(key, count)
+  bus.emit(consoleViewerTopic(runId, deviceIdx), { runId, deviceIdx, count })
+  return count
+}
+
+/** 减少日志查看者并广播（不会小于 0） */
+export function removeConsoleViewer(runId: string, deviceIdx: number): number {
+  const key = viewerKey(runId, deviceIdx)
+  const previous = consoleViewerCounts.get(key) ?? 0
+  if (previous === 0) return 0
+  const count = previous - 1
+  if (count === 0) consoleViewerCounts.delete(key)
+  else consoleViewerCounts.set(key, count)
+  bus.emit(consoleViewerTopic(runId, deviceIdx), { runId, deviceIdx, count })
+  return count
+}
+
+/** 设备运行结束时清理残留的日志查看者计数 */
+export function clearConsoleViewers(runId: string, deviceIdx: number): void {
+  consoleViewerCounts.delete(viewerKey(runId, deviceIdx))
+}

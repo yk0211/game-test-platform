@@ -178,12 +178,37 @@ fi
 
 echo "导入镜像 …"
 if [ "$NEW_LAYOUT" = 1 ]; then
-  $ENGINE load -i "$TMP/web.tar"
+  # 捕获 load 输出，解析本次导入的 web 镜像真实 tag/ID。
+  # 关键：绝不能用目标机 .env 里的 WEB_IMAGE 去探测——那是上次部署残留的旧值，
+  # 会命中旧镜像（表现为"部署了但代码没变"）。镜像来源只认本次 load 的结果。
+  WEB_LOAD_OUT=$($ENGINE load -i "$TMP/web.tar" 2>&1)
+  printf '%s\n' "$WEB_LOAD_OUT"
+  NEW_WEB_REF=$(printf '%s\n' "$WEB_LOAD_OUT" | sed -n 's/.*Loaded image: //p' | head -n 1 | tr -d '\r')
+  if [ -z "$NEW_WEB_REF" ]; then
+    NEW_WEB_REF=$(printf '%s\n' "$WEB_LOAD_OUT" | sed -n 's/.*Loaded image ID: //p' | head -n 1 | tr -d '\r')
+  fi
   $ENGINE load -i "$TMP/browserless.tar"
   $ENGINE load -i "$TMP/rustfs.tar"
 else
   $ENGINE load -i "$TMP/images.tar"
+  NEW_WEB_REF=""
 fi
+
+# 解析本次导入的 web 镜像 ID：优先用 load 输出的名字，其次用包内 runtime-images.env。
+image_id() { $ENGINE image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
+PKG_WEB_IMAGE=$(grep '^WEB_IMAGE=' "$TMP/runtime-images.env" | head -n 1 | cut -d= -f2- || true)
+NEW_WEB_ID=""
+if [ -n "$NEW_WEB_REF" ]; then
+  NEW_WEB_ID=$(image_id "$NEW_WEB_REF")
+fi
+if [ -z "$NEW_WEB_ID" ] && [ -n "$PKG_WEB_IMAGE" ]; then
+  # 短名 gametest-web:latest 在 podman 下规范化为 docker.io/library/...，先查这个
+  for c in "docker.io/library/$PKG_WEB_IMAGE" "localhost/$PKG_WEB_IMAGE" "$PKG_WEB_IMAGE"; do
+    NEW_WEB_ID=$(image_id "$c")
+    [ -n "$NEW_WEB_ID" ] && break
+  done
+fi
+echo "本次导入的 web 镜像 ID：${NEW_WEB_ID:-未解析到}"
 
 if [ -f "$DEPLOY/compose.yaml" ] && [ "${KEEP_COMPOSE:-0}" != "1" ]; then
   BAK="$DEPLOY/compose.yaml.bak.$(date +%Y%m%d-%H%M%S)"
@@ -309,21 +334,41 @@ if [ -d "$ROOT/data" ]; then
   chown -R "$(id -u):$(id -g)" "$ROOT/data" 2>/dev/null || true
 fi
 
-# podman-compose（classic builder）对 ${VAR:-default} 插值支持不完整，展开为空时会把
-# web 的镜像名回退成 <project>_web；且它有时忽略 compose 的 image 直接按 <project>_web 找镜像。
-# 对策：①探测实际存在的 web 镜像并写死 image；②给该镜像打 <project>_web 系列别名兜底。
-WEB_CAND=$(grep '^WEB_IMAGE=' "$ENV_FILE" | head -n 1 | cut -d= -f2- || true)
+# ---- 修复"部署了但代码没变"根因 ----
+# 旧逻辑从目标机 .env 读 WEB_IMAGE 再探测 tag，若用户保留了旧 .env，
+# 会命中上次部署残留的旧镜像（tag 名相同但 ID 不同），compose 就被写死指向旧代码。
+# 新逻辑：只认本次 load 进来的 NEW_WEB_ID，把自己的 tag 覆盖到所有别名，
+# 这样无论 podman-compose 按 image 还是 <project>_web 找，都指向新镜像。
 PROJECT=$(sed -n 's/^name:[[:space:]]*//p' "$DEPLOY/compose.yaml" | head -n 1 | tr -d '\r')
 [ -n "$PROJECT" ] || PROJECT=$(basename "$ROOT")
 
-WEB_SRC=""
-for cand in "$WEB_CAND" "${WEB_CAND#localhost/}" "localhost/gametest-web:latest" \
-            "gametest-web:latest" "localhost/gametest-mvp-web:latest" \
-            "gametest-mvp-web:latest" "localhost/${PROJECT}-web:latest" "${PROJECT}-web:latest"; do
-  [ -n "$cand" ] || continue
-  if $ENGINE image inspect "$cand" >/dev/null 2>&1; then WEB_SRC="$cand"; break; fi
-done
-[ -n "$WEB_SRC" ] || WEB_SRC="localhost/gametest-web:latest"
+if [ -n "$NEW_WEB_ID" ]; then
+  # 用本次导入的镜像 ID 反查一个可用的规范名，后续统一用 NEW_WEB_ID 打 tag
+  WEB_SRC="$NEW_WEB_REF"
+  [ -n "$WEB_SRC" ] || WEB_SRC="docker.io/library/${PKG_WEB_IMAGE:-gametest-web:latest}"
+  echo "强制使用本次导入的 web 镜像：$WEB_SRC（ID=$NEW_WEB_ID）"
+
+  # 把所有可能被 podman-compose 命中的别名重新指向新镜像，覆盖旧 tag
+  for alias in \
+    "$PKG_WEB_IMAGE" "localhost/$PKG_WEB_IMAGE" "docker.io/library/$PKG_WEB_IMAGE" \
+    "gametest-web:latest" "localhost/gametest-web:latest" \
+    "${PROJECT}-web:latest" "localhost/${PROJECT}-web:latest" \
+    "${PROJECT}_web:latest" "localhost/${PROJECT}_web:latest" "${PROJECT}_web"
+  do
+    [ -n "$alias" ] || continue
+    $ENGINE tag "$NEW_WEB_ID" "$alias" >/dev/null 2>&1 || true
+  done
+else
+  echo "警告：未能解析本次导入的 web 镜像 ID，回退到按 tag 探测（可能命中旧镜像）" >&2
+  WEB_CAND=$(grep '^WEB_IMAGE=' "$ENV_FILE" | head -n 1 | cut -d= -f2- || true)
+  WEB_SRC=""
+  for cand in "$WEB_CAND" "${WEB_CAND#localhost/}" "docker.io/library/gametest-web:latest" \
+              "localhost/gametest-web:latest" "gametest-web:latest"; do
+    [ -n "$cand" ] || continue
+    if $ENGINE image inspect "$cand" >/dev/null 2>&1; then WEB_SRC="$cand"; break; fi
+  done
+  [ -n "$WEB_SRC" ] || WEB_SRC="localhost/gametest-web:latest"
+fi
 
 # 校验三个镜像的 ID 必须互不相同。旧版单 tar 会把所有 tag 串到同一个 image，
 # 导致 browserless/rustfs 容器跑成 web 应用（CDP 握手超时、rustfs 9000 拒连）。
@@ -333,7 +378,6 @@ RS_VER=$(grep '^RUSTFS_VERSION=' "$TMP/runtime-images.env" | head -n 1 | cut -d=
 [ -n "$RS_VER" ] || RS_VER=$(grep '^RUSTFS_VERSION=' "$DEPLOY/.env.example" | head -n 1 | cut -d= -f2- || true)
 [ -n "$RS_VER" ] || RS_VER=1.0.0
 RS_IMAGE="docker.io/rustfs/rustfs:$RS_VER"
-image_id() { $ENGINE image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }
 WEB_ID=$(image_id "$WEB_SRC")
 BL_ID=$(image_id "$BL_IMAGE")
 RS_ID=$(image_id "$RS_IMAGE")
@@ -342,12 +386,28 @@ if { [ -n "$WEB_ID" ] && [ "$WEB_ID" = "$BL_ID" ]; } || { [ -n "$WEB_ID" ] && [ 
   echo "  请改用新版 export-images.sh 重新导出（每个镜像单独存 tar）后重新导入。" >&2
   exit 1
 fi
+# 兜底校验：compose 最终用的 web 镜像必须就是本次导入的那个，防止仍指向旧镜像
+if [ -n "$NEW_WEB_ID" ] && [ "$WEB_ID" != "$NEW_WEB_ID" ]; then
+  echo "错误：web 镜像仍指向旧镜像！compose 用 $WEB_ID，本次导入的是 $NEW_WEB_ID。" >&2
+  exit 1
+fi
 echo "镜像 ID 校验通过：web=${WEB_ID:-?} browserless=${BL_ID:-?} rustfs=${RS_ID:-?}"
 
-# ① 写死 compose 里的 image（避开 ${VAR:-default} 插值）
+# ① 写死 web 服务的 image（避开 ${VAR:-default} 插值，也兼容上次导入已写死的旧 compose）
+# 只改 web 服务段（services 下第一个二级 key 通常就是 web），绝不碰 browserless/rustfs。
 FIXED_COMPOSE="$DEPLOY/compose.yaml.fixed.$$"
 awk -v img="$WEB_SRC" '
-  /^[[:space:]]*image:[[:space:]]*\$\{WEB_IMAGE/ {
+  /^services:[[:space:]]*$/ { in_services=1; print; next }
+  in_services && /^[^[:space:]#]/ { in_services=0 }
+  # 服务定义行可能是 "  browserless-1: &bl" / "  browserless-2: { <<: *bl }"，
+  # 冒号后带锚点/合并语法，不能用 :[[:space:]]*$ 收尾，否则匹配不上导致 in_web 残留、
+  # 把后续服务的 image 也改成 web 镜像（browserless 跑成 web → CDP 握手超时）。
+  in_services && /^  [A-Za-z0-9_-]+:/ {
+    svc=$0; sub(/^  /,"",svc); sub(/:.*/,"",svc)
+    in_web = (svc=="web")
+    print; next
+  }
+  in_web && /^[[:space:]]*image:[[:space:]]*/ {
     match($0, /^[[:space:]]*/)
     printf "%simage: %s\n", substr($0, 1, RLENGTH), img
     next

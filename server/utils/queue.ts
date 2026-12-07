@@ -57,9 +57,21 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   }
   saveRun(run)
 
-  // 每个设备任务独立跟踪，避免用全局 onIdle() 误判其它并发运行的 run
-  const tasks = expanded.map(({ device }, idx) =>
-    queue.add(async () => {
+  // 单设备硬超时：防止某个 CDP 调用永久挂起，拖住整个 run 不汇总。
+  // 但含 manual（人工接管）步骤的用例，时间由用户掌控，不能设超时——否则长时间手工测试会被掐断。
+  const testCase = getCasesForUser(ownerId).find(c => c.id === input.caseId)
+  const hasManual = !!testCase && /(^|\n)\s*-\s*manual\b/.test(testCase.yaml)
+  const DEVICE_HARD_TIMEOUT = 5 * 60_000
+
+  // 每个设备任务独立跟踪，避免用全局 onIdle() 误判其它并发运行的 run。
+  // 关键：超时计时从「任务真正拿到执行槽」起算，排队等待队列的时间不计入。
+  // 否则并发占满时，排在后面的窗口会在还没开始前就被误判为「设备运行硬超时」。
+  const guarded = expanded.map(({ device }, idx) => {
+    let signalStart!: () => void
+    const started = new Promise<void>(resolve => { signalStart = resolve })
+
+    const task = queue.add(async () => {
+      signalStart() // 拿到执行槽，此刻才开始计时
       try {
         await executeDeviceRun(run.id, idx, device)
       } catch (err: any) {
@@ -69,32 +81,39 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
         if (!latest || !dr) return
         dr.status = 'failed'
         dr.error = err?.message || String(err)
+        dr.finishedAt = dr.finishedAt || Date.now()
         saveRun(latest)
       }
-    }),
-  )
+    })
 
-  // 单设备硬超时：防止某个 CDP 调用永久挂起，拖住整个 run 不汇总。
-  // 但含 manual（人工接管）步骤的用例，时间由用户掌控，不能设超时——否则长时间手工测试会被掐断。
-  const testCase = getCasesForUser(ownerId).find(c => c.id === input.caseId)
-  const hasManual = !!testCase && /(^|\n)\s*-\s*manual\b/.test(testCase.yaml)
-  const DEVICE_HARD_TIMEOUT = 5 * 60_000
-  const guarded = tasks.map((task, idx) => {
     if (hasManual) return task // 人工测试：完全不设硬超时
-    return Promise.race([
-      task,
-      new Promise<void>((resolve) => setTimeout(() => {
-        const latest = getRun(run.id)
-        const dr = latest?.devices[idx]
-        if (dr && (dr.status === 'running' || dr.status === 'pending')) {
-          dr.status = 'failed'
-          dr.error = `设备运行硬超时（${DEVICE_HARD_TIMEOUT / 1000}s）`
-          dr.finishedAt = Date.now()
-          saveRun(latest!)
-        }
-        resolve()
-      }, DEVICE_HARD_TIMEOUT)),
-    ])
+
+    return (async () => {
+      await started
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          task,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              const latest = getRun(run.id)
+              const dr = latest?.devices[idx]
+              if (dr && (dr.status === 'running' || dr.status === 'pending')) {
+                dr.status = 'failed'
+                dr.error = `设备运行硬超时（${DEVICE_HARD_TIMEOUT / 1000}s）`
+                dr.finishedAt = Date.now()
+                saveRun(latest!)
+              }
+              // 只让汇总不再等待；底层任务仍占着队列槽，不能提前释放，
+              // 否则队列会把槽分给新任务，造成实际并发超过上限。
+              resolve()
+            }, DEVICE_HARD_TIMEOUT)
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    })()
   })
 
   // 本 run 的所有子任务结束后才汇总状态（用 guarded，超时任务也会被计入）

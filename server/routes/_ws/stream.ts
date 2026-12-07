@@ -2,7 +2,8 @@ import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPubl
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRun } from '../../utils/store'
-import { takeoverResultTopic } from '../../utils/bus'
+import { eventTopic, takeoverResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
+import { getConsoleHistory } from '../../utils/console-buffer'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
 function userOf(peer: any): UserPublic | null {
@@ -28,21 +29,60 @@ function canAccess(peer: any, runId: string): boolean {
 interface PeerSubs {
   topics: string[]
   handlers: Array<(...args: any[]) => void>
+  /** 当前订阅的设备，用于退订 / 断线时精确减少观看者计数 */
+  runId?: string
+  deviceIdx?: number
+  /** 日志订阅单独一组：日志页与设备墙可以是同一 peer 的两路独立订阅 */
+  logTopics: string[]
+  logHandlers: Array<(...args: any[]) => void>
+  logRunId?: string
+  logDeviceIdx?: number
 }
 
 function subsOf(peer: any): PeerSubs {
-  if (!peer.__subs) peer.__subs = { topics: [], handlers: [] } as PeerSubs
+  if (!peer.__subs) peer.__subs = { topics: [], handlers: [], logTopics: [], logHandlers: [] } as PeerSubs
   return peer.__subs as PeerSubs
 }
 
+/** 清除画面订阅（含观看者计数） */
 function clearSubs(peer: any) {
   const s = subsOf(peer)
   s.handlers.forEach((h, i) => {
     const topic = s.topics[i]
     if (topic) bus.off(topic, h)
   })
+  // 解绑与减计数放在一起，保证 subscribe / unsubscribe / close 三条路径都不会漏减
+  if (s.runId !== undefined && s.deviceIdx !== undefined) {
+    removeViewer(s.runId, s.deviceIdx)
+    s.runId = undefined
+    s.deviceIdx = undefined
+  }
   s.topics = []
   s.handlers = []
+}
+
+/** 清除日志订阅（含日志查看者计数），与画面订阅互不影响 */
+function clearLogSubs(peer: any) {
+  const s = subsOf(peer)
+  s.logHandlers.forEach((h, i) => {
+    const topic = s.logTopics[i]
+    if (topic) bus.off(topic, h)
+  })
+  if (s.logRunId !== undefined && s.logDeviceIdx !== undefined) {
+    removeConsoleViewer(s.logRunId, s.logDeviceIdx)
+    s.logRunId = undefined
+    s.logDeviceIdx = undefined
+  }
+  s.logTopics = []
+  s.logHandlers = []
+}
+
+/** 挂日志监听：与 on() 类似但写进 log 组，避免误清画面订阅 */
+function onLog(peer: any, topic: string, handler: (...args: any[]) => void) {
+  bus.on(topic, handler)
+  const s = subsOf(peer)
+  s.logTopics.push(topic)
+  s.logHandlers.push(handler)
 }
 
 function on(peer: any, topic: string, handler: (...args: any[]) => void) {
@@ -85,6 +125,14 @@ export default defineWebSocketHandler({
         peer.send(JSON.stringify({ type: 'error', message: '无权访问该运行' }))
         return
       }
+      const prev = subsOf(peer)
+      if (prev.runId === msg.runId && prev.deviceIdx === msg.deviceIdx) {
+        // 同一路重复订阅：只重发末帧，避免计数先减后加造成帧策略来回抖动
+        const sameLast = getLastFrame(msg.runId, msg.deviceIdx)
+        if (sameLast) peer.send(sameLast)
+        peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
+        return
+      }
       clearSubs(peer)
       // 1. 帧：二进制直发
       on(peer, frameTopic(msg.runId, msg.deviceIdx), (frame: Buffer) => peer.send(frame))
@@ -102,11 +150,16 @@ export default defineWebSocketHandler({
         peer.send(JSON.stringify({ type: 'status', runId: msg.runId, deviceIdx: msg.deviceIdx, status: payload.status } as WsServerMessage))
       })
       // 4. 接管执行回执：网络切换成功后更新 UI，失败时保留原状态
-      on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string }) => {
+      on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; key?: string; text?: string }) => {
         peer.send(JSON.stringify({
           type: 'takeover_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
         } as WsServerMessage))
       })
+      // 订阅建立后才计数：上面的 clearSubs 已减掉旧订阅，这里加新订阅
+      addViewer(msg.runId, msg.deviceIdx)
+      const s = subsOf(peer)
+      s.runId = msg.runId
+      s.deviceIdx = msg.deviceIdx
       peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
       return
     }
@@ -125,9 +178,45 @@ export default defineWebSocketHandler({
       if (!canAccess(peer, msg.runId)) return
       publishFinish(msg.runId, msg.deviceIdx)
     }
+
+    if (msg.type === 'subscribe_logs') {
+      if (!canAccess(peer, msg.runId)) {
+        peer.send(JSON.stringify({ type: 'error', message: '无权访问该运行' }))
+        return
+      }
+      const prev = subsOf(peer)
+      if (prev.logRunId === msg.runId && prev.logDeviceIdx === msg.deviceIdx) return
+      clearLogSubs(peer)
+      // 日志订阅只挂事件通道（仅 console 类），不订阅帧、不加画面观看者计数
+      onLog(peer, eventTopic(msg.runId), (payload: { runId: string; deviceIdx: number; event: RunEvent }) => {
+        if (payload.deviceIdx !== msg.deviceIdx) return
+        if (payload.event.type !== 'console') return
+        peer.send(JSON.stringify({ type: 'event', runId: msg.runId, deviceIdx: msg.deviceIdx, event: payload.event } as WsServerMessage))
+      })
+      addConsoleViewer(msg.runId, msg.deviceIdx)
+      const s = subsOf(peer)
+      s.logRunId = msg.runId
+      s.logDeviceIdx = msg.deviceIdx
+      // 先补历史，再刷新实时流；complete 表示运行是否已结束（结束后不会再有实时日志）
+      const run = getRun(msg.runId)
+      const dr = run?.devices[msg.deviceIdx]
+      peer.send(JSON.stringify({
+        type: 'console_history', runId: msg.runId, deviceIdx: msg.deviceIdx,
+        events: getConsoleHistory(msg.runId, msg.deviceIdx),
+        complete: dr ? dr.status !== 'running' : true,
+        logKey: dr?.consoleLogKey,
+      } as WsServerMessage))
+      return
+    }
+
+    if (msg.type === 'unsubscribe_logs') {
+      clearLogSubs(peer)
+      return
+    }
   },
 
   close(peer) {
     clearSubs(peer)
+    clearLogSubs(peer)
   },
 })

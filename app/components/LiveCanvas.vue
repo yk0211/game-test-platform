@@ -15,7 +15,7 @@ const props = defineProps<{
 
 const runId = computed(() => props.runId)
 const deviceIdx = computed(() => props.deviceIdx)
-const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, finish, drawStill } = useLiveStream(runId, deviceIdx)
+const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx)
 
 /** 挂载即用最后一张已落盘截图垫底（多为设备墙手动捕获）；实时帧/回放末帧随后覆盖 */
 onMounted(() => {
@@ -23,12 +23,11 @@ onMounted(() => {
   const last = shots[shots.length - 1]
   if (last) drawStill(`/api/artifacts/${last}`)
 })
-const keyInput = ref('')
 const toast = ref('')
 const busy = ref(false)
 
-/** 等比适配：canvas 宽度铺满格子，高度按比例自适应 */
-const canvasStyle = { width: '100%', height: 'auto' }
+/** 等比适配：canvas 宽度铺满格子，高度按比例自适应。touch-action:none 阻止浏览器把拖拽解释成页面滚动/缩放 */
+const canvasStyle: Record<string, string> = { width: '100%', height: 'auto', touchAction: 'none', userSelect: 'none' }
 
 /** 横屏旋转：只改本窗口 CDP 视口；坐标换算与尺寸展示同步交换宽高 */
 const rotated = ref(false)
@@ -98,19 +97,21 @@ async function uploadCapture(blob: Blob, kind: 'screenshot' | 'video') {
   })
 }
 
-/** 截图：把当前 canvas 帧编码成 JPEG 落盘 */
+/**
+ * 截图：改为服务端 CDP 抓帧落盘（quality 90）。
+ * 原先 canvas.toBlob 拿到的是 q88 screencast 帧的二次编码，细节已经损失；
+ * CDP 抓的是浏览器当前真实画面，且不受 canvas 显示缩放影响。
+ */
 async function captureScreenshot() {
-  const el = canvas.value
-  if (!hasFrame() || !el) { notify('暂无画面'); return }
+  if (!props.active || !connected.value) { notify('运行未在进行或画面未连接'); return }
   if (busy.value) return
   busy.value = true
   try {
-    const blob = await new Promise<Blob | null>(resolve => el.toBlob(resolve, 'image/jpeg', 0.85))
-    if (!blob) { notify('截图失败'); return }
-    await uploadCapture(blob, 'screenshot')
+    const key = await sendCapture()
+    drawStill(`/api/artifacts/${key}`)
     notify('截图已保存')
   } catch (err: any) {
-    notify(`截图失败：${err?.data?.statusMessage || err?.message || '未知错误'}`)
+    notify(`截图失败：${err?.message || '未知错误'}`)
   } finally {
     busy.value = false
   }
@@ -175,6 +176,17 @@ function toggleRecording() {
 onUnmounted(() => {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop()
   recordStream?.getTracks().forEach(t => t.stop())
+  releaseAllPointers()
+  releaseAllKeys()
+})
+
+/** 实例结束：停录屏、释放按压触点与按键，避免残留 touch / 按键卡住 */
+watch(() => props.active, (active) => {
+  if (!active) {
+    if (recording.value) stopRecording()
+    releaseAllPointers()
+    releaseAllKeys()
+  }
 })
 
 /** 把 canvas 上的鼠标/触摸坐标换算成设备 CSS 视口坐标 */
@@ -193,40 +205,169 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
   }
 }
 
-// 手势识别：按下-移动-抬起。位移小于阈值算 tap，否则算 swipe（下拉/滚动）。
-const SWIPE_THRESHOLD = 12 // CSS 视口像素
-let gestureStart: { x: number; y: number } | null = null
+/**
+ * 拖拽：按下即发 touchStart，移动按节流实时发 touchMove，抬起/取消发 touchEnd。
+ * 每个触点独立跟踪（pointerId 作为标识），因此多指和多路窗口互不干扰。
+ * 原地按下抬起（无 move）会被浏览器合成 click，等价于一次 tap。
+ */
+const DRAG_THROTTLE_MS = 16 // 约 60fps，与 screencast 帧率相当；过密只会压垮 CDP 通道
+const activePointers = new Map<number, { x: number; y: number; lastMoveAt: number }>()
 
 function onPointerDown(ev: PointerEvent) {
   if (!props.active || !connected.value) return
-  gestureStart = toViewportPoint(ev.clientX, ev.clientY)
+  const p = toViewportPoint(ev.clientX, ev.clientY)
+  activePointers.set(ev.pointerId, { ...p, lastMoveAt: 0 })
   ;(ev.target as HTMLElement).setPointerCapture?.(ev.pointerId)
+  // 点画面即聚焦 canvas，之后可直接敲键盘控制这台设备
+  canvas.value?.focus()
+  sendTakeover({ action: 'dragStart', pointerId: ev.pointerId, x: p.x, y: p.y })
+}
+
+function onPointerMove(ev: PointerEvent) {
+  const state = activePointers.get(ev.pointerId)
+  if (!state || !props.active || !connected.value) return
+  const now = Date.now()
+  if (now - state.lastMoveAt < DRAG_THROTTLE_MS) return
+  state.lastMoveAt = now
+  const p = toViewportPoint(ev.clientX, ev.clientY)
+  state.x = p.x; state.y = p.y
+  sendTakeover({ action: 'dragMove', pointerId: ev.pointerId, x: p.x, y: p.y })
 }
 
 function onPointerUp(ev: PointerEvent) {
-  if (!gestureStart) return
-  const start = gestureStart
-  gestureStart = null
+  if (!activePointers.has(ev.pointerId)) return
+  activePointers.delete(ev.pointerId)
   if (!props.active || !connected.value) return
-  const end = toViewportPoint(ev.clientX, ev.clientY)
-  const dx = end.x - start.x
-  const dy = end.y - start.y
-  if (Math.hypot(dx, dy) < SWIPE_THRESHOLD) {
-    sendTakeover({ action: 'tap', x: end.x, y: end.y })
-  } else {
-    // 滑动方向：从起点到终点，服务端据此模拟手指拖动
-    sendTakeover({ action: 'swipe', fromX: start.x, fromY: start.y, toX: end.x, toY: end.y })
+  // 抬起时用最终坐标收尾，保证轨迹终点准确（最后一次 move 可能被节流丢掉）
+  const p = toViewportPoint(ev.clientX, ev.clientY)
+  sendTakeover({ action: 'dragMove', pointerId: ev.pointerId, x: p.x, y: p.y })
+  sendTakeover({ action: 'dragEnd', pointerId: ev.pointerId, x: p.x, y: p.y })
+}
+
+function onPointerCancel(ev: PointerEvent) {
+  if (!activePointers.delete(ev.pointerId)) return
+  sendTakeover({ action: 'dragEnd', pointerId: ev.pointerId })
+}
+
+/** 组件卸载/运行结束时释放所有未抬起的触点，避免服务端残留按压状态 */
+function releaseAllPointers() {
+  for (const id of activePointers.keys()) {
+    sendTakeover({ action: 'dragEnd', pointerId: id })
+  }
+  activePointers.clear()
+}
+
+/**
+ * 键盘直控：canvas 聚焦后，把原生 keydown/keyup 实时转发到设备。
+ * 这样组合键（Ctrl+A）、长按重复、按键抬起时机都保留，不再依赖「输入框 + 发送」。
+ */
+const canvasFocused = ref(false)
+const heldKeys = new Set<string>()
+type Modifiers = { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean }
+const NO_MODIFIERS: Modifiers = { ctrl: false, shift: false, alt: false, meta: false }
+
+/** DOM KeyboardEvent.key → Playwright 键名（多数一致，只需处理空格与别名） */
+function toPlaywrightKey(key: string): string | null {
+  if (key === ' ') return 'Space'
+  if (key === 'Esc') return 'Escape'
+  if (key === 'Del') return 'Delete'
+  if (key === 'Dead' || key === 'Process' || key === 'Unidentified') return null
+  return key
+}
+
+function currentModifiers(ev: KeyboardEvent): Modifiers {
+  return { ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey }
+}
+
+/** Ctrl/Cmd+C：设备 Chrome 的剪贴板与本机隔离，改为读设备选区后写回本机剪贴板 */
+async function requestCopy() {
+  try {
+    const text = await sendCopy()
+    if (!text) { notify('未选中可复制的文本'); return }
+    try {
+      await navigator.clipboard.writeText(text)
+      notify('已复制到剪贴板')
+    } catch {
+      // 非安全上下文或权限不足时降级：临时 textarea + execCommand
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.position = 'fixed'
+      ta.style.opacity = '0'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      document.body.removeChild(ta)
+      notify(ok ? '已复制到剪贴板' : '复制失败：浏览器未授权剪贴板')
+    }
+  } catch (err: any) {
+    notify(`复制失败：${err?.message || '未知错误'}`)
   }
 }
 
-function onPointerCancel() { gestureStart = null }
+function onKeyDown(ev: KeyboardEvent) {
+  if (!props.active || !connected.value) return
+  // IME 组字过程中的 keydown 不作为实体键转发：组合完成的文本走 compositionend
+  if (ev.isComposing) return
+  const key = toPlaywrightKey(ev.key)
+  if (!key) return
+  // 复制组合键由专用链路处理，不把 c 当普通键打到设备里
+  if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && key.toLowerCase() === 'c') {
+    ev.preventDefault()
+    void requestCopy()
+    return
+  }
+  // 阻止浏览器默认行为（空格/方向键滚动页面、Tab 切焦点、Backspace 后退）
+  if (['Space', 'Tab', 'Backspace', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) {
+    ev.preventDefault()
+  }
+  heldKeys.add(key)
+  sendTakeover({ action: 'keyDown', key, modifiers: currentModifiers(ev), repeat: ev.repeat })
+}
 
-function sendKey() {
-  if (!keyInput.value) return
-  if (!props.active) { notify('运行已结束，无法发送按键'); return }
-  if (!connected.value) { notify('画面未连接，请稍候'); return }
-  sendTakeover({ action: 'key', key: keyInput.value })
-  keyInput.value = ''
+function onKeyUp(ev: KeyboardEvent) {
+  if (!props.active || !connected.value) return
+  if (ev.isComposing) return
+  const key = toPlaywrightKey(ev.key)
+  if (!key) return
+  heldKeys.delete(key)
+  sendTakeover({ action: 'keyUp', key, modifiers: currentModifiers(ev) })
+}
+
+/** IME 组字完成：把最终文本整体插入，比逐字符 key 更准确 */
+function onCompositionEnd(ev: CompositionEvent) {
+  if (!props.active || !connected.value || !ev.data) return
+  sendTakeover({ action: 'insertText', text: ev.data })
+}
+
+/**
+ * 粘贴：本机剪贴板与设备隔离，直接从 paste 事件取文本注入设备输入框。
+ * 必须 preventDefault，否则非可编辑的 canvas 上的粘贴会被浏览器忽略。
+ */
+function onPaste(ev: ClipboardEvent) {
+  if (!props.active || !connected.value) return
+  const text = ev.clipboardData?.getData('text/plain') || ''
+  if (!text) return
+  ev.preventDefault()
+  sendTakeover({ action: 'insertText', text })
+  notify('已粘贴到设备')
+}
+
+function onCanvasFocus() {
+  canvasFocused.value = true
+}
+
+function onCanvasBlur() {
+  canvasFocused.value = false
+  releaseAllKeys()
+}
+
+/** 失焦/结束/卸载时抬起所有按住的键，避免设备里出现「按键卡住」 */
+function releaseAllKeys() {
+  for (const key of heldKeys) {
+    sendTakeover({ action: 'keyUp', key, modifiers: NO_MODIFIERS })
+  }
+  heldKeys.clear()
+  sendTakeover({ action: 'keySync', modifiers: NO_MODIFIERS })
 }
 
 /** 手动结束本设备测试：DSL 的 manual 步骤收到后即继续/收尾 */
@@ -253,23 +394,22 @@ async function finishTest() {
     <div class="tile__stage">
       <div class="tile__screen">
         <canvas
-          ref="canvas" :style="canvasStyle" :class="{ clickable: active }"
-          @pointerdown="onPointerDown" @pointerup="onPointerUp" @pointercancel="onPointerCancel"
+          ref="canvas" :style="canvasStyle" :class="{ clickable: active, focused: canvasFocused }"
+          tabindex="0"
+          @pointerdown="onPointerDown" @pointermove="onPointerMove" @pointerup="onPointerUp" @pointercancel="onPointerCancel"
+          @keydown="onKeyDown" @keyup="onKeyUp" @compositionend="onCompositionEnd" @paste="onPaste"
+          @focus="onCanvasFocus" @blur="onCanvasBlur"
         />
       </div>
       <div v-if="!connected" class="overlay">连接中…</div>
       <div v-if="recording" class="rec-badge">● 录制中</div>
     </div>
-    <div class="tile__controls">
-      <input v-model="keyInput" class="grow" placeholder="按键或文本，如 Enter / hello" :disabled="!active" @keyup.enter="sendKey" />
-      <button class="btn btn--secondary btn--sm" :disabled="!active" @click="sendKey">发送</button>
-    </div>
     <div class="tile__controls tile__controls--actions">
-      <button class="btn btn--secondary btn--sm" :disabled="busy" @click="captureScreenshot">截图</button>
+      <button class="btn btn--secondary btn--sm" :disabled="!active || busy" @click="captureScreenshot">截图</button>
       <button
         class="btn btn--sm"
         :class="recording ? 'btn--primary' : 'btn--secondary'"
-        :disabled="busy"
+        :disabled="!active || busy"
         @click="toggleRecording"
       >{{ recording ? '停止录屏' : '录屏' }}</button>
       <button
@@ -303,6 +443,8 @@ async function finishTest() {
 </template>
 
 <style scoped>
+/* 键盘直控：聚焦中的画面加一圈提示，避免用户不知道按键发给哪一路 */
+.tile canvas.focused { outline: 2px solid var(--accent, #4f9cf9); outline-offset: -2px; }
 .tile__controls--actions { flex-wrap: nowrap; gap: 4px; }
 .tile__controls--actions .btn { width: auto; padding-inline: 8px; font-size: 12px; }
 @media (max-width: 360px) {

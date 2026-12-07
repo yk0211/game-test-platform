@@ -23,9 +23,15 @@ usage() {
   - data/ 业务数据：默认不随包迁移，请自行拷贝（含账号/游戏/用例/运行记录）
   - rustfs_data 卷：历史录屏对象存储，不在镜像内；如需保留请单独迁移该卷
 
+构建策略（修复“打包进旧代码”问题）：
+  - 构建前 untag 所有旧 web 镜像名，并用 --no-cache 强制重建；
+  - 构建后校验镜像内 .output 产物时间戳，早于本次构建则直接报错退出，
+    避免 podman 层缓存把几天前的旧代码打进迁移包。
+
 可选环境变量：
-  INCLUDE_DATA=1  打包 data/ 业务数据（默认关闭）
-  TMPDIR          临时目录（Windows Git Bash 下建议设为 /tmp）
+  INCLUDE_DATA=1   打包 data/ 业务数据（默认关闭）
+  VERIFY_TOKEN=串  新代码标志（如 signalStart），构建后在镜像 .output 内校验，缺则报错退出
+  TMPDIR           临时目录（Windows Git Bash 下建议设为 /tmp）
 EOF
 }
 
@@ -112,14 +118,67 @@ RUSTFS_IMAGE="docker.io/rustfs/rustfs:$RUSTFS_VERSION"
 
 compose() { $COMPOSE -f "$DEPLOY/compose.yaml" "$@"; }
 
-echo "构建 web 镜像（compose 服务 web）"
-compose build web
+# ---- 修复打包 bug：强制无缓存重建 web 镜像 ----
+# 现象：源码已更新，但导出的 web.tar 里 .output 是几天前的旧构建（新功能不生效）。
+# 根因：podman/buildah 的 layer cache 命中了旧层，compose build 没有真正重新构建。
+# 对策：先 untag 所有可能的旧 web 镜像名，再 --no-cache 构建；构建后校验产物时间戳。
+PROJECT=$(sed -n 's/^name:[[:space:]]*//p' "$DEPLOY/compose.yaml" | head -n 1 | tr -d '\r')
+[ -n "$PROJECT" ] || PROJECT=$(basename "$ROOT")
+
+echo "清理旧 web 镜像 tag（避免 build 缓存复用旧代码）"
+for old in \
+  "$PROJECT-web:latest" \
+  "localhost/$PROJECT-web:latest" \
+  "docker.io/library/$PROJECT-web:latest" \
+  "$PROJECT-web" \
+  "$WEB_IMAGE" \
+  "localhost/$WEB_IMAGE"
+do
+  if has_image "$old"; then
+    echo "  rmi: $old"
+    $ENGINE image rm -f "$old" >/dev/null 2>&1 || true
+  fi
+done
+
+echo "无缓存重建 web 镜像（compose build --no-cache web）"
+BUILD_STARTED=$(date +%s 2>/dev/null || echo 0)
+compose build --no-cache web
+
+# 校验：镜像内 .output/server/index.mjs 的 mtime 必须 >= 构建开始时间，
+# 否则说明 build 仍在复用旧产物，直接报错，避免又打出一个“旧代码包”。
+verify_web_fresh() {
+  probe=$($ENGINE run --rm --entrypoint node "$1" \
+    -e "const fs=require('fs');const p='.output/server/index.mjs';if(!fs.existsSync(p))process.exit(3);process.stdout.write(String(Math.floor(fs.statSync(p).mtimeMs/1000)))" \
+    2>/dev/null || true)
+  case "$probe" in
+    ''|*[!0-9]*|0)
+      echo "  提示：无法读取镜像内产物时间戳，跳过新鲜度校验（人工确认 .output 时间）" >&2
+      return 0 ;;
+  esac
+  if [ "$BUILD_STARTED" != 0 ] && [ "$probe" -lt "$BUILD_STARTED" ]; then
+    echo "错误：web 镜像内产物是旧代码（产物时间 $probe < 构建开始 $BUILD_STARTED）。" >&2
+    echo "  请确认源码已更新到本机、podman 无残留缓存后重试。" >&2
+    return 1
+  fi
+  echo "  web 产物新鲜度校验通过（mtime=$probe）"
+
+  # 可选：VERIFY_TOKEN=某段只在新版本出现的字符串（如 signalStart），
+  # 在镜像 .output 内 grep，确认期望的新代码确实打进了包。
+  if [ -n "${VERIFY_TOKEN:-}" ]; then
+    echo "  校验新代码标志：$VERIFY_TOKEN"
+    if ! $ENGINE run --rm --entrypoint node -e "VERIFY_TOKEN=$VERIFY_TOKEN" "$1" -e \
+      "const fs=require('fs'),path=require('path');const tok=process.env.VERIFY_TOKEN;let hit=false;const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(e.isFile()&&/\.(mjs|js|cjs|json)$/.test(e.name)){try{if(fs.readFileSync(p,'utf8').includes(tok)){hit=true;return}}catch(_){}}}};walk('.output/server');process.exit(hit?0:1)" \
+      >/dev/null 2>&1; then
+      echo "错误：镜像内未找到新代码标志 $VERIFY_TOKEN，疑似打包了旧代码。" >&2
+      return 1
+    fi
+    echo "  新代码标志校验通过"
+  fi
+}
 
 # compose 实现差异：docker compose 按 image: 字段打 tag，
 # podman-compose（classic builder）实际打成 <project>-web:latest。
 # 两种名字都要识别，并给同一个镜像补上 WEB_IMAGE tag，目标机按哪个名字找都能命中。
-PROJECT=$(sed -n 's/^name:[[:space:]]*//p' "$DEPLOY/compose.yaml" | head -n 1 | tr -d '\r')
-[ -n "$PROJECT" ] || PROJECT=$(basename "$ROOT")
 WEB_TAGS=""
 for cand in \
   "$PROJECT-web:latest" \
@@ -141,6 +200,7 @@ fi
 [ -n "$WEB_TAGS" ] || { echo "错误：构建后未找到 web 镜像（检查 compose build 日志）" >&2; exit 1; }
 
 first_web=$(printf '%s' "$WEB_TAGS" | awk '{print $1}')
+verify_web_fresh "$first_web" || exit 1
 if ! has_image "$WEB_IMAGE"; then
   echo "补打 tag：$first_web -> $WEB_IMAGE"
   $ENGINE tag "$first_web" "$WEB_IMAGE"
