@@ -18,7 +18,7 @@
 
 从单个 `iPhone 17 Pro Max` 画像开出的 4 个独立窗口并行运行。每个窗口都有独立的实时画面、截图/录屏按钮和人工接管控件。
 
-![四窗口设备墙效果图](./docs/screenshot-device-wall.jpg)
+![四窗口设备墙效果图](./docs/screenshot-device-wall.png)
 
 ## 架构
 

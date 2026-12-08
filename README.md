@@ -18,7 +18,7 @@ Container runtime is **Podman** (rootless preferred). The application code itsel
 
 Four independent windows from one `iPhone 17 Pro Max` profile, running side by side. Each window has its own live view, capture buttons and manual takeover controls.
 
-![Device wall with four independent windows](./docs/screenshot-device-wall.jpg)
+![Device wall with four independent windows](./docs/screenshot-device-wall.png)
 
 ## Architecture
 
