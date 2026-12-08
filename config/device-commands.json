@@ -1,0 +1,12 @@
+{
+  "commands": [
+    {
+      "id": "enable-cocos-debug",
+      "label": "开启日志",
+      "expression": "cc.debug._resetDebugSetting(1)",
+      "frame": "*",
+      "timeoutMs": 5000,
+      "description": "遍历所有 frame，在游戏上下文开启 Cocos 引擎日志（等同 Chrome 控制台选中 casino (index.html) 后执行 cc.debug._resetDebugSetting(1)）"
+    }
+  ]
+}

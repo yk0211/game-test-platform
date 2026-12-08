@@ -65,12 +65,20 @@ export class FrameRecorder {
     })
   }
 
-  /** 接收一帧 JPEG：先广播给设备墙（与录屏解耦），再按需喂给编码器 */
-  push(frame: Buffer): void {
+  /**
+   * 接收一帧 JPEG：按需广播给设备墙，再按需喂给编码器。
+   *
+   * @param broadcast 是否把这一帧推给前台。高清模式下必须为 false：
+   *   screencast 是 1x CSS 帧，若与 captureScreenshot 的 2x/3x 帧交替广播，
+   *   canvas 会在两种清晰度之间反复重绘，表现为文字持续闪烁。
+   *   末帧缓存由高清帧自己更新，关闭广播不会让新订阅者黑屏。
+   */
+  push(frame: Buffer, broadcast = true): void {
     if (this.finished) return
-    // 设备墙广播无条件执行：录屏关闭或 ffmpeg 崩溃都不能让画面变黑屏
-    // broadcastFrame 内部既广播也缓存末帧，供新订阅者回放
-    broadcastFrame(this.runId, this.deviceIdx, frame)
+    if (broadcast) {
+      // broadcastFrame 内部既广播也缓存末帧，供新订阅者回放
+      broadcastFrame(this.runId, this.deviceIdx, frame)
+    }
     if (!this.recording) return
     if (!this.ffmpeg?.stdin || this.ffmpeg.stdin.destroyed || !this.ffmpeg.stdin.writable) return
     if (this.frameCount % 2 === 0) {

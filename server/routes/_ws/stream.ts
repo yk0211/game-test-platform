@@ -2,7 +2,7 @@ import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPubl
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRun } from '../../utils/store'
-import { eventTopic, takeoverResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
+import { eventTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
 import { getConsoleHistory } from '../../utils/console-buffer'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
@@ -155,6 +155,12 @@ export default defineWebSocketHandler({
           type: 'takeover_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
         } as WsServerMessage))
       })
+      // 5. 配置命令执行回执
+      on(peer, commandResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; text?: string; details?: string[] }) => {
+        peer.send(JSON.stringify({
+          type: 'command_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
+        } as WsServerMessage))
+      })
       // 订阅建立后才计数：上面的 clearSubs 已减掉旧订阅，这里加新订阅
       addViewer(msg.runId, msg.deviceIdx)
       const s = subsOf(peer)
@@ -172,6 +178,11 @@ export default defineWebSocketHandler({
     if (msg.type === 'takeover') {
       if (!canAccess(peer, msg.runId)) return
       bus.emit(takeoverTopic(msg.runId, msg.deviceIdx), msg)
+    }
+
+    if (msg.type === 'run_command') {
+      if (!canAccess(peer, msg.runId)) return
+      bus.emit(commandTopic(msg.runId, msg.deviceIdx), msg)
     }
 
     if (msg.type === 'finish') {
@@ -192,6 +203,13 @@ export default defineWebSocketHandler({
         if (payload.deviceIdx !== msg.deviceIdx) return
         if (payload.event.type !== 'console') return
         peer.send(JSON.stringify({ type: 'event', runId: msg.runId, deviceIdx: msg.deviceIdx, event: payload.event } as WsServerMessage))
+      })
+      // 「开启日志」等配置命令从日志页发起，回执必须回到这条 WS。
+      // 原先只在画面 subscribe 里注册，日志页单独订阅时命令会永远等待回执。
+      onLog(peer, commandResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; text?: string; details?: string[] }) => {
+        peer.send(JSON.stringify({
+          type: 'command_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
+        } as WsServerMessage))
       })
       addConsoleViewer(msg.runId, msg.deviceIdx)
       const s = subsOf(peer)

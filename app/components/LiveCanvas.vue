@@ -15,7 +15,26 @@ const props = defineProps<{
 
 const runId = computed(() => props.runId)
 const deviceIdx = computed(() => props.deviceIdx)
-const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx)
+/** 横屏旋转：只改本窗口 CDP 视口；坐标换算与尺寸展示同步交换宽高 */
+const rotated = ref(false)
+/**
+ * canvas 内部固定尺寸 = 设备物理像素（CSS 视口 × DPR）。
+ * 高清模式推 3x、交互兜底推 1x，两者尺寸不同；固定 backing store 后统一缩放铺满，
+ * 不再随帧尺寸重建画布，消除多实例下的文字闪烁。横屏时宽高互换。
+ */
+const getBackingSize = (): { width: number; height: number } | null => {
+  const vp = props.actualViewport || (props.viewport ? { ...props.viewport, dpr: props.dpr || 1 } : null)
+  if (!vp) return null
+  const dpr = Math.max(1, Math.min(4, vp.dpr || 1))
+  const w = Math.round(vp.width * dpr)
+  const h = Math.round(vp.height * dpr)
+  return rotated.value ? { width: h, height: w } : { width: w, height: h }
+}
+const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
+
+/** 点击「日志」：通知父组件切到日志 tab 并定位到本设备 */
+const emit = defineEmits<{ openLogs: [deviceIdx: number] }>()
+function openLogs() { emit('openLogs', deviceIdx.value) }
 
 /** 挂载即用最后一张已落盘截图垫底（多为设备墙手动捕获）；实时帧/回放末帧随后覆盖 */
 onMounted(() => {
@@ -29,8 +48,6 @@ const busy = ref(false)
 /** 等比适配：canvas 宽度铺满格子，高度按比例自适应。touch-action:none 阻止浏览器把拖拽解释成页面滚动/缩放 */
 const canvasStyle: Record<string, string> = { width: '100%', height: 'auto', touchAction: 'none', userSelect: 'none' }
 
-/** 横屏旋转：只改本窗口 CDP 视口；坐标换算与尺寸展示同步交换宽高 */
-const rotated = ref(false)
 const networkMode = ref<'normal' | 'weak' | 'offline'>('normal')
 const networkBusy = ref(false)
 
@@ -210,7 +227,9 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
  * 每个触点独立跟踪（pointerId 作为标识），因此多指和多路窗口互不干扰。
  * 原地按下抬起（无 move）会被浏览器合成 click，等价于一次 tap。
  */
-const DRAG_THROTTLE_MS = 16 // 约 60fps，与 screencast 帧率相当；过密只会压垮 CDP 通道
+// 30fps 已足够贴合手指且和 screencast(everyNthFrame=2 → 30fps) 同频。
+// 16ms(60fps) 会产生两倍于画面帧率的 CDP 调用，多实例下队列积压反而让滑动更卡。
+const DRAG_THROTTLE_MS = 32
 const activePointers = new Map<number, { x: number; y: number; lastMoveAt: number }>()
 
 function onPointerDown(ev: PointerEvent) {
@@ -436,6 +455,7 @@ async function finishTest() {
         title="完全离线，不发网络请求"
         @click="setNetwork('offline')"
       >断线</button>
+      <button class="btn btn--secondary btn--sm" title="查看本设备 Console 日志" @click="openLogs">日志</button>
       <button v-if="active" class="btn btn--danger btn--sm" @click="finishTest">结束</button>
     </div>
     <div v-if="toast" class="tile__tip">{{ toast }}</div>

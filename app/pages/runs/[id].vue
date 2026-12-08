@@ -19,6 +19,31 @@ watch(() => route.query.view, (v) => {
 const finishingAll = ref(false)
 const toast = ref('')
 const wall = ref<{ batchRotate: () => Promise<void>; batchBusy: boolean } | null>(null)
+/** 从设备墙「日志」按钮进入时，指定日志面板默认选中的设备 */
+const logDeviceIdx = ref(0)
+function openLogs(idx: number) {
+  logDeviceIdx.value = idx
+  tab.value = 'logs'
+}
+/** 日志页「开启日志」勾选与已开启设备：提升到父组件，
+ *  LogViewer 在 tab 切换时被 v-if 销毁，状态放组件内会丢失。 */
+const enableEngineLog = ref(false)
+const enabledLogDevices = ref<string[]>([])
+function onLogEnabled(idx: number) {
+  const key = `${id.value}:${idx}`
+  if (!enabledLogDevices.value.includes(key)) enabledLogDevices.value.push(key)
+}
+/** 自动滚动按实例独立设置，且跨 tab 保留 */
+const autoScrollByDevice = ref<Record<number, boolean>>({})
+function setAutoScroll(idx: number, on: boolean) {
+  autoScrollByDevice.value = { ...autoScrollByDevice.value, [idx]: on }
+}
+/** 开启日志的失败提示按实例独立，避免切实例后沿用上一台的失败状态 */
+type LogFailInfo = { hint: string; message: string; details: string[] }
+const logFailByDevice = ref<Record<number, LogFailInfo | null>>({})
+function setLogFail(idx: number, info: LogFailInfo | null) {
+  logFailByDevice.value = { ...logFailByDevice.value, [idx]: info }
+}
 
 /** 多开时不用逐窗口点「结束」，一次给所有仍在运行的窗口发结束信号 */
 async function finishAll() {
@@ -85,9 +110,22 @@ onUnmounted(() => clearInterval(timer))
       :run-id="run.id"
       :devices="run.devices"
       :active="run.status === 'running'"
+      @open-logs="openLogs"
     />
     <RunReport v-if="tab === 'report'" :run="run" />
     <!-- 日志作为页内 tab 直接切换，不再跳转独立 URL；用 v-if 切走时断开 WS 订阅 -->
-    <LogViewer v-if="tab === 'logs'" :run-id="run.id" :devices="run.devices" />
+    <LogViewer
+      v-if="tab === 'logs'"
+      :run-id="run.id"
+      :devices="run.devices"
+      :initial-device-idx="logDeviceIdx"
+      v-model:enable-log="enableEngineLog"
+      :enabled-devices="enabledLogDevices"
+      @log-enabled="onLogEnabled"
+      :auto-scroll-by-device="autoScrollByDevice"
+      @update:auto-scroll="setAutoScroll"
+      :fail-by-device="logFailByDevice"
+      @update:fail="setLogFail"
+    />
   </div>
 </template>

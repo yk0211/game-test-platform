@@ -3,17 +3,78 @@ import type { DeviceRun } from '#shared/types'
 import { useConsoleLog } from '~/composables/useConsoleLog'
 
 /** 日志主体：设备列表 + 工具栏 + 日志行。运行详情页 tab 与独立日志页共用。 */
-const props = defineProps<{ runId: string; devices: DeviceRun[] }>()
+const props = defineProps<{
+  runId: string
+  devices: DeviceRun[]
+  /** 从设备墙「日志」按钮进入时指定默认设备；不传则第一台 */
+  initialDeviceIdx?: number
+  /** 勾选状态与已开启设备由父组件持有：本组件切 tab 会被 v-if 销毁重建 */
+  enableLog: boolean
+  enabledDevices: string[]
+  /** 自动滚动按实例独立存储（key = 设备序号），默认开启 */
+  autoScrollByDevice: Record<number, boolean>
+  /** 开启日志的失败提示按实例独立，避免切实例后沿用上一台的失败状态 */
+  failByDevice: Record<number, { hint: string; message: string; details: string[] } | null>
+}>()
+const emit = defineEmits<{
+  'update:enableLog': [value: boolean]
+  'log-enabled': [idx: number]
+  'update:autoScroll': [idx: number, value: boolean]
+  'update:fail': [idx: number, value: { hint: string; message: string; details: string[] } | null]
+}>()
 
 const activeIdx = ref(0)
+// 从设备墙点进来时定位到对应设备；用户之后在设备列表里手动切换不受影响。
+watch(() => props.initialDeviceIdx, (v) => {
+  if (typeof v === 'number' && v >= 0 && v < props.devices.length) activeIdx.value = v
+}, { immediate: true })
 const deviceIdx = computed(() => activeIdx.value)
 const current = computed(() => props.devices[activeIdx.value])
-const { events, connected, complete } = useConsoleLog(toRef(props, 'runId'), deviceIdx)
+const { events, connected, complete, sendCommand } = useConsoleLog(toRef(props, 'runId'), deviceIdx)
 
 const level = ref<'all' | 'info' | 'warn' | 'error'>('all')
 const keyword = ref('')
-const autoScroll = ref(true)
+/** 每个实例各自记住自动滚动开关；未设置过则默认开启 */
+const autoScroll = computed({
+  get: () => props.autoScrollByDevice[deviceIdx.value] ?? true,
+  set: (v: boolean) => emit('update:autoScroll', deviceIdx.value, v),
+})
 const logBox = ref<HTMLElement | null>(null)
+
+/** 勾选后对当前设备执行服务端配置的「开启日志」命令（在 casino iframe 上下文） */
+const logBusy = ref(false)
+/** 当前实例的失败提示，由父组件按实例存储；切实例不沿用上一台的状态 */
+const failInfo = computed(() => props.failByDevice[deviceIdx.value] || null)
+const showFailDetail = ref(false)
+watch(deviceIdx, () => { showFailDetail.value = false })
+/** 只在失败时显示提示；成功状态由勾选框体现，不额外显示文字 */
+const hintText = computed(() => failInfo.value?.hint || '')
+watch(
+  [() => props.enableLog, connected, deviceIdx, () => props.runId],
+  async ([on, isConnected, idx]) => {
+    if (!on || !isConnected || logBusy.value) return
+    const key = `${props.runId}:${idx}`
+    // 切回日志 tab 时 connected 从 false 变 true 会再次触发；已开启的设备不重复执行
+    if (props.enabledDevices.includes(key)) return
+    logBusy.value = true
+    showFailDetail.value = false
+    emit('update:fail', idx, null)
+    try {
+      await sendCommand('enable-cocos-debug')
+      emit('log-enabled', idx)
+    } catch (err: any) {
+      const message = String(err?.message || err || '命令执行失败')
+      emit('update:fail', idx, { hint: `开启失败：${message}`, message, details: Array.isArray(err?.details) ? err.details : [] })
+      // 失败时回退勾选，用户重新勾选即可重试
+      emit('update:enableLog', false)
+    } finally {
+      logBusy.value = false
+    }
+  },
+)
+function onEnableLogChange(ev: Event) {
+  emit('update:enableLog', (ev.target as HTMLInputElement).checked)
+}
 
 const filtered = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
@@ -67,6 +128,21 @@ function countBy(lv: 'info' | 'warn' | 'error') { return events.value.filter(e =
         <div class="lv-tools">
           <input v-model="keyword" class="lv-search" placeholder="过滤日志…" aria-label="过滤日志" />
           <label class="lv-check"><input v-model="autoScroll" type="checkbox" />自动滚动</label>
+          <label class="lv-check"><input type="checkbox" :checked="enableLog" :disabled="logBusy" @change="onEnableLogChange" />开启日志</label>
+          <span v-if="hintText" class="lv-hint" :class="{ fail: !!failInfo }" :title="hintText">{{ hintText }}</span>
+          <div v-if="failInfo" class="lv-fail">
+            <button class="lv-fail-more" @click="showFailDetail = !showFailDetail">{{ showFailDetail ? '收起' : '详情' }}</button>
+            <div v-if="showFailDetail" class="lv-fail-detail">
+              <div class="lv-fail-title">{{ failInfo.message }}</div>
+              <template v-if="failInfo.details.length">
+                <div class="lv-fail-sub">当前页面 frame 列表：</div>
+                <ul>
+                  <li v-for="(u, i) in failInfo.details.slice(0, 12)" :key="i">{{ u }}</li>
+                  <li v-if="failInfo.details.length > 12">… 另有 {{ failInfo.details.length - 12 }} 个</li>
+                </ul>
+              </template>
+            </div>
+          </div>
           <button class="lv-clear" @click="clear">清空</button>
           <a
             v-if="current?.consoleLogKey"
@@ -120,6 +196,15 @@ function countBy(lv: 'info' | 'warn' | 'error') { return events.value.filter(e =
 .lv-check input { accent-color: var(--accent); width: 14px; height: 14px; margin: 0; }
 .lv-check input:focus,
 .lv-check input:focus-visible { outline: none; box-shadow: none; border-color: var(--line); }
+.lv-hint { font-size: 12px; color: var(--muted); white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.lv-hint.fail { color: var(--danger); }
+.lv-fail { position: relative; display: inline-flex; align-items: center; }
+.lv-fail-more { padding: 0; border: 0; background: none; color: var(--danger); font-size: 12px; text-decoration: underline; cursor: pointer; }
+.lv-fail-detail { position: absolute; top: calc(100% + 8px); right: 0; z-index: 20; width: min(560px, 78vw); max-height: 320px; overflow: auto; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / .16); font-size: 12px; line-height: 1.5; }
+.lv-fail-title { color: var(--ink); font-weight: 500; word-break: break-word; }
+.lv-fail-sub { margin-top: 8px; color: var(--muted); }
+.lv-fail-detail ul { margin: 4px 0 0; padding-left: 18px; }
+.lv-fail-detail li { color: var(--muted); word-break: break-all; padding: 1px 0; }
 .lv-clear, .lv-download { padding: 5px 10px; font-size: 12px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface); color: var(--ink); text-decoration: none; white-space: nowrap; cursor: pointer; transition: border-color .15s; }
 .lv-clear:hover, .lv-download:hover { border-color: var(--accent); }
 .lv-download { border-color: var(--accent); color: var(--accent); }

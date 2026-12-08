@@ -172,6 +172,11 @@ export type WsClientMessage =
   /** 仅订阅 console 日志（不占画面观看名额、不触发实时帧流） */
   | { type: 'subscribe_logs'; runId: string; deviceIdx: number }
   | { type: 'unsubscribe_logs'; runId: string; deviceIdx: number }
+  /**
+   * 执行设备窗口下方配置的命令按钮（JS 表达式只存在于服务端配置，客户端只传 id）。
+   * requestId 用于匹配 command_result 回执。
+   */
+  | { type: 'run_command'; runId: string; deviceIdx: number; commandId: string; requestId: string }
   /** 用户手动结束某台设备的测试（配合 DSL manual 步骤，时间由用户掌控） */
   | { type: 'finish'; runId: string; deviceIdx: number }
 
@@ -180,6 +185,8 @@ export type WsServerMessage =
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
   | { type: 'takeover_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; /** capture 成功时返回落盘的产物 key */ key?: string; /** copy 成功时返回设备内选中的文本 */ text?: string }
+  /** 命令按钮执行回执：text 为 JS 表达式求值结果的 JSON 字符串（console.log 的输出走 event 通道） */
+  | { type: 'command_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; text?: string; /** 失败诊断详情（如当前 frame URL 列表），不在工具栏直接铺开 */ details?: string[] }
   | { type: 'subscribed'; runId: string; deviceIdx: number }
   /** 订阅日志时先补发环形缓冲里的历史 console，再收实时 event */
   | { type: 'console_history'; runId: string; deviceIdx: number; events: RunEvent[]; complete: boolean; /** 运行结束后环形缓冲已清空，完整日志从这个产物 key 拉取 */ logKey?: string }

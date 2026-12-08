@@ -14,6 +14,42 @@ export function useConsoleLog(runId: Ref<string>, deviceIdx: Ref<number>) {
   const complete = ref(false)
   let ws: WebSocket | null = null
 
+  /** 配置命令回执等待表（与画面通道无关，复用日志页这条 WS） */
+  interface CommandResult { text?: string }
+  const pendingCommands = new Map<string, {
+    resolve: (r: CommandResult) => void
+    reject: (err: Error) => void
+    timer: ReturnType<typeof setTimeout>
+  }>()
+
+  function settleCommand(requestId: string, error?: string, text?: string, details?: string[]) {
+    const pending = pendingCommands.get(requestId)
+    if (!pending) return
+    clearTimeout(pending.timer)
+    pendingCommands.delete(requestId)
+    if (error) {
+      const err = new Error(error) as Error & { details?: string[] }
+      if (details?.length) err.details = details
+      pending.reject(err)
+    } else pending.resolve({ text })
+  }
+
+  /**
+   * 执行服务端白名单命令（如 enable-cocos-debug）。
+   * 表达式不下发，前端只传 commandId；运行结束后 CDP 会话关闭，会明确失败。
+   */
+  function sendCommand(commandId: string, timeoutMs = 8000): Promise<CommandResult> {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error('日志连接未建立'))
+    const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`
+    return new Promise<CommandResult>((resolve, reject) => {
+      const timer = setTimeout(() => settleCommand(requestId, '命令执行超时'), timeoutMs)
+      pendingCommands.set(requestId, { resolve, reject, timer })
+      ws!.send(JSON.stringify({
+        type: 'run_command', runId: runId.value, deviceIdx: deviceIdx.value, commandId, requestId,
+      }))
+    })
+  }
+
   /** 从 RustFS 拉完整 JSONL（运行结束后才有），避免只显示最近 500 条 */
   async function loadFullLog(key: string) {
     try {
@@ -38,6 +74,10 @@ export function useConsoleLog(runId: Ref<string>, deviceIdx: Ref<number>) {
       if (typeof ev.data !== 'string') return
       try {
         const msg = JSON.parse(ev.data)
+        if (msg.type === 'command_result') {
+          settleCommand(msg.requestId, msg.ok ? undefined : (msg.error || '命令执行失败'), msg.text, msg.details)
+          return
+        }
         if (msg.type === 'console_history') {
           // 历史与可能先到的实时 event 合并去重后按时间升序；同毫秒多条日志用内容区分
           const merged = new Map<string, RunEvent>()
@@ -64,6 +104,7 @@ export function useConsoleLog(runId: Ref<string>, deviceIdx: Ref<number>) {
     }
     ws = null
     connected.value = false
+    for (const requestId of [...pendingCommands.keys()]) settleCommand(requestId, '连接已断开')
   }
 
   /** 切换设备时清空上一路的日志，避免两路混在一起 */
@@ -76,5 +117,5 @@ export function useConsoleLog(runId: Ref<string>, deviceIdx: Ref<number>) {
   onUnmounted(disconnect)
   watch([runId, deviceIdx], () => { reset(); connect() })
 
-  return { events, connected, complete, reset, connect, disconnect }
+  return { events, connected, complete, reset, connect, disconnect, sendCommand }
 }

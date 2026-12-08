@@ -26,6 +26,10 @@ export const statusTopic = (runId: string) => `status:${runId}`
 export const takeoverTopic = (runId: string, deviceIdx: number) => `takeover:${runId}:${deviceIdx}`
 /** 接管执行回执通道：takeover-result:<runId>:<deviceIdx> */
 export const takeoverResultTopic = (runId: string, deviceIdx: number) => `takeover-result:${runId}:${deviceIdx}`
+/** 配置命令按钮通道：command:<runId>:<deviceIdx> */
+export const commandTopic = (runId: string, deviceIdx: number) => `command:${runId}:${deviceIdx}`
+/** 配置命令执行回执通道：command-result:<runId>:<deviceIdx> */
+export const commandResultTopic = (runId: string, deviceIdx: number) => `command-result:${runId}:${deviceIdx}`
 /** 用户手动结束信号通道：finish:<runId>:<deviceIdx>（DSL manual 步骤等待它） */
 export const finishTopic = (runId: string, deviceIdx: number) => `finish:${runId}:${deviceIdx}`
 /** 观看者数量变化通道：viewers:<runId>:<deviceIdx>（runner 据此切换帧策略） */

@@ -3,15 +3,26 @@ import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
-import { broadcastFrame } from './frame-cache'
-import { bus, eventTopic, statusTopic, takeoverTopic, takeoverResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
+import { broadcastFrame, frameHash } from './frame-cache'
+import { bus, eventTopic, statusTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
+import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { waitFinish } from './finish-signal'
 import { getGamesForUser, getCasesForUser, getRun, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
 import type { DeviceProfile, DeviceRun, RunEvent, RunRecord, WsClientMessage } from '#shared/types'
 
 const cfg = useRuntimeConfig()
+
+/**
+ * 生效 DPR：把高 DPR 设备压到上限，降低 captureScreenshot 编码开销与多实例帧率抖动。
+ * 上限为 0/未配置时保留设备原始 DPR（真机模拟）。
+ */
+function effDpr(device: DeviceProfile): number {
+  const cap = Number(cfg.hiResDprCap) || 0
+  const raw = device.descriptor.deviceScaleFactor || 1
+  return cap > 0 ? Math.min(raw, cap) : raw
+}
 
 /** 浏览器启动参数：无 GPU 环境用 SwiftShader 软渲染 */
 const LAUNCH_ARGS = [
@@ -73,7 +84,7 @@ async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Sessio
   const browser = await connectBrowser(url, base)
   const context = await browser.newContext({
     viewport: device.descriptor.viewport,
-    deviceScaleFactor: device.descriptor.deviceScaleFactor,
+    deviceScaleFactor: effDpr(device),
     isMobile: device.descriptor.isMobile,
     hasTouch: device.descriptor.hasTouch,
     userAgent: device.descriptor.userAgent,
@@ -89,7 +100,7 @@ async function openSession(device: DeviceProfile, deviceIdx = 0): Promise<Sessio
     height: device.descriptor.viewport.height,
     screenWidth: device.descriptor.viewport.width,
     screenHeight: device.descriptor.viewport.height,
-    deviceScaleFactor: device.descriptor.deviceScaleFactor,
+    deviceScaleFactor: effDpr(device),
     mobile: device.descriptor.isMobile,
     screenOrientation: { type: 'portraitPrimary', angle: 0 },
   })
@@ -139,9 +150,113 @@ function attachCollectors(run: RunRecord, dr: DeviceRun, deviceIdx: number, page
 }
 
 /**
+ * 执行配置命令：在指定 frame 上下文里跑服务端写死的 JS 表达式，并把返回值回执给前端。
+ *
+ * frame 选择规则（与游戏常嵌 iframe 的现状对齐）：
+ *   - 未配置 frame：只跑主 frame
+ *   - frame='*'：跑所有 frame，任一成功即回执（用于不确定游戏在哪个 iframe 时）
+ *   - frame 为 URL 子串（如 'index.html'）：只跑 URL 命中的 frame
+ *
+ * console.log 的输出不需要在这里处理：page.on('console') 已覆盖所有 frame，
+ * 有人观看画面/日志时会采集并走 event 通道；这里只回执表达式的返回值。
+ */
+async function runConfiguredCommand(
+  run: RunRecord,
+  session: Session,
+  deviceIdx: number,
+  cmd: DeviceCommand,
+  requestId: string,
+): Promise<void> {
+  // error 只放一句话，诊断信息（frame 列表等）走 details，避免前端工具栏被长串 URL 撑爆。
+  const reply = (ok: boolean, text?: string, error?: string, details?: string[]) => {
+    bus.emit(commandResultTopic(run.id, deviceIdx), { requestId, ok, text, error, details })
+  }
+
+  try {
+    const frames = session.page.frames()
+    let targets: typeof frames
+    if (!cmd.frame) {
+      targets = [session.page.mainFrame()]
+    } else if (cmd.frame === '*') {
+      targets = frames
+    } else {
+      targets = frames.filter(f => f.url().includes(cmd.frame!))
+      if (!targets.length) {
+        reply(false, undefined, `未找到游戏 iframe（匹配 "${cmd.frame}"）`, frames.map(f => f.url()))
+        return
+      }
+    }
+
+    const timeoutMs = cmd.timeoutMs ?? 5000
+    let lastValue: unknown
+    let lastError: unknown
+    let succeeded = false
+    for (const frame of targets) {
+      try {
+        // 用 Promise.race 做超时：frame.evaluate 本身没有 per-call timeout 参数
+        lastValue = await Promise.race([
+          frame.evaluate(cmd.expression),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`命令超时（${timeoutMs}ms）`)), timeoutMs)),
+        ])
+        succeeded = true
+        break
+      } catch (err) {
+        lastError = err
+      }
+    }
+
+    if (!succeeded) {
+      const raw = (lastError as any)?.message || String(lastError || '命令执行失败')
+      const msg = raw.length > 160 ? `${raw.slice(0, 160)}…` : raw
+      reply(false, undefined, msg, targets.map(f => f.url()))
+      return
+    }
+
+    // 返回值序列化：对象转 JSON 字符串，undefined/null 给可展示占位
+    let text: string
+    if (lastValue === undefined) text = '(无返回值)'
+    else if (typeof lastValue === 'string') text = lastValue
+    else {
+      try { text = JSON.stringify(lastValue) } catch { text = String(lastValue) }
+    }
+    reply(true, text)
+  } catch (err: any) {
+    reply(false, undefined, err?.message || String(err))
+  }
+}
+
+/**
  * 挂载人工接管：监听 WS 指令并转成 drag/touch/keyboard/rotate/network 操作。
  * rotate/network 直接改本设备的 CDP 会话，不影响其它窗口。
  */
+/**
+ * 用户输入活跃标记：captureScreenshot(3x) 编码一张图要 100~300ms，和 Input.dispatchTouchEvent
+ * 共用同一条 CDP session 会被串行阻塞——touchStart/touchEnd 间隔被拉长，游戏就不识别为 tap
+ * （表现为弹窗 X 按钮点不动）。因此交互窗口内暂停高清抓帧，改由 screencast 1x 帧兜底画面。
+ */
+const inputActivity = new Map<string, number>()
+// 交互静默期：最后一次输入后多久恢复高清抓帧。取 300ms——足够让 click/touch 序列落地，
+// 又不会让画面长时间停滞。过长会导致 Explore 等连续操作场景画面冻结感明显。
+const INPUT_QUIET_MS = 300
+const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
+const markInput = (runId: string, deviceIdx: number) => inputActivity.set(inputKey(runId, deviceIdx), Date.now())
+const isInputActive = (runId: string, deviceIdx: number) =>
+  Date.now() - (inputActivity.get(inputKey(runId, deviceIdx)) || 0) < INPUT_QUIET_MS
+
+/**
+ * 每设备一条 CDP 串行队列：把用户输入（drag/tap）和高清抓帧放到同一队列，
+ * 保证 touch 序列不会被正在进行的 captureScreenshot 打断（渲染进程被编码占满时，
+ * 并发的 Input.dispatchTouchEvent 会被延迟到 touchStart/touchEnd 间隔异常，游戏不识别为 tap）。
+ */
+const cdpQueues = new Map<string, Promise<void>>()
+function enqueueCdp(key: string, task: () => Promise<void>): Promise<void> {
+  const prev = cdpQueues.get(key) || Promise.resolve()
+  const next = prev.then(task).catch(() => { /* 单条失败不中断后续 */ })
+  cdpQueues.set(key, next)
+  void next.then(() => { if (cdpQueues.get(key) === next) cdpQueues.delete(key) })
+  return next
+}
+
 function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, device: DeviceProfile): () => void {
   const deviceHasTouch = device.descriptor.hasTouch
   const topic = takeoverTopic(run.id, deviceIdx)
@@ -154,7 +269,6 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   // 所以按 id 维护整张表，而不是只发变化的那个点，否则多指会互相覆盖。
   const activeTouches = new Map<number, { x: number; y: number }>()
   let mouseDragging = false
-  let dragQueue: Promise<void> = Promise.resolve()
 
   /** CDP touchPoints 负载：id 直接用浏览器 pointerId（非负整数），保证多指稳定 */
   const touchPoints = () => Array.from(activeTouches.entries()).map(([id, p]) => ({
@@ -166,11 +280,13 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
    * 否则会出现 move 早于 start 或 end 早于最后一个 move，游戏收不到完整轨迹。
    */
   function enqueueDrag(task: () => Promise<void>) {
-    dragQueue = dragQueue.then(task).catch(() => { /* 单条失败不中断后续拖拽 */ })
+    // 与高清抓帧共享 CDP 队列：输入优先且不与 captureScreenshot 并发，避免 touch 序列被打断。
+    enqueueCdp(inputKey(run.id, deviceIdx), task)
   }
 
   /** 起点：触屏登记触点并发 touchStart；非触屏移动鼠标并按下 */
   async function dragStart(pointerId: number, x: number, y: number) {
+    markInput(run.id, deviceIdx)
     if (deviceHasTouch) {
       activeTouches.set(pointerId, { x, y })
       await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: touchPoints() })
@@ -185,6 +301,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
 
   /** 移动：触屏更新坐标并发 touchMove；非触屏直接 move（保持按下态） */
   async function dragMove(pointerId: number, x: number, y: number) {
+    markInput(run.id, deviceIdx)
     if (deviceHasTouch) {
       if (!activeTouches.has(pointerId)) return // 未登记 start 的 move 直接丢弃
       activeTouches.set(pointerId, { x, y })
@@ -197,6 +314,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
 
   /** 抬起：触屏移除触点并发 touchEnd（带剩余触点）；非触屏释放鼠标 */
   async function dragEnd(pointerId: number) {
+    markInput(run.id, deviceIdx)
     if (deviceHasTouch) {
       if (!activeTouches.delete(pointerId)) return
       await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: touchPoints() })
@@ -281,7 +399,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
       height,
       screenWidth: width,
       screenHeight: height,
-      deviceScaleFactor: device.descriptor.deviceScaleFactor,
+      deviceScaleFactor: effDpr(device),
       mobile: device.descriptor.isMobile,
       screenOrientation: {
         type: landscape ? 'landscapePrimary' : 'portraitPrimary',
@@ -552,6 +670,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         await session.page.keyboard.insertText(msg.text!)
       })
     } else if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
+      markInput(run.id, deviceIdx)
       tapAt(session.page, deviceHasTouch, msg.x, msg.y).catch(() => {})
     } else if (msg.action === 'swipe'
       && msg.fromX !== undefined && msg.fromY !== undefined
@@ -573,8 +692,23 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     }
   }
   bus.on(topic, handler as any)
+
+  /** 配置命令按钮：客户端只传 commandId，表达式从服务端配置取，防止任意 JS 注入 */
+  const cmdTopic = commandTopic(run.id, deviceIdx)
+  const cmdHandler = (msg: WsClientMessage) => {
+    if (msg.type !== 'run_command' || !msg.requestId) return
+    const cmd = findDeviceCommand(msg.commandId)
+    if (!cmd) {
+      bus.emit(commandResultTopic(run.id, deviceIdx), { requestId: msg.requestId, ok: false, error: `未找到命令配置：${msg.commandId}` })
+      return
+    }
+    void runConfiguredCommand(run, session, deviceIdx, cmd, msg.requestId)
+  }
+  bus.on(cmdTopic, cmdHandler as any)
+
   return () => {
     bus.off(topic, handler as any)
+    bus.off(cmdTopic, cmdHandler as any)
     session.page.off('framenavigated', onNavigate)
     stopWeakGlitch()
     releaseDrag()
@@ -899,7 +1033,7 @@ export async function executeDeviceRun(
   dr.deviceId = device.id
   dr.category = device.category
   dr.viewport = { ...device.descriptor.viewport }
-  dr.deviceScaleFactor = device.descriptor.deviceScaleFactor
+  dr.deviceScaleFactor = effDpr(device)
   bus.emit(statusTopic(runId), { runId, deviceIdx, status: 'running' })
   saveRun(run)
 
@@ -907,6 +1041,9 @@ export async function executeDeviceRun(
   let recorder: FrameRecorder | null = null
   let detachTakeover: (() => void) | null = null
   let watchdog: ReturnType<typeof setInterval> | null = null
+  // 高清抓帧的兜底定时器与交互恢复定时器要在 finally 里清理，故声明在 try 外
+  let hiResTimer: ReturnType<typeof setInterval> | null = null
+  let afterInputTimer: ReturnType<typeof setTimeout> | null = null
   // 空闲降帧的定时器与监听器要在 finally 里清理，故声明在 try 外
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let onViewers: ((p: { runId: string; deviceIdx: number; count: number }) => void) | null = null
@@ -935,6 +1072,18 @@ export async function executeDeviceRun(
     let frameCount = 0
     let restarting = false
     let sessionDead = false
+    // 高清观看帧：screencast 只给 1x CSS 帧（DPR=3 时仍 402px 宽），显示到格子会糊。
+    // 有人观看时用 captureScreenshot 抓物理像素帧（3x）走前台；screencast 帧只喂录屏，
+    // 不再广播给前端，避免 1x/3x 交替导致 canvas 反复 resize 闪烁。
+    const HIRES_ENABLED = !!cfg.hiResView
+    const HIRES_INTERVAL = Math.max(100, 1000 / (Number(cfg.hiResFps) || 8))
+    let hiResBusy = false
+    let hiResFrames = 0
+    let lastScreencastHash = 0 // 上一次 screencast 帧指纹，用于识别画面变化
+    let lastHiResAt = 0 // 上次高清抓帧时间，节流用（screencast 高帧率时不追赶）
+    // 兜底心跳：即使 screencast 因页面完全静止不推帧，也按低频抓一次，
+    // 保证首帧可达、交互结束能恢复。真正的画面变化由 screencast 回调即时触发。
+    const HIRES_FALLBACK_INTERVAL = Math.max(1000, HIRES_INTERVAL * 5)
     // 会话一旦被关闭（容器重启 / OOM / Browserless 超时），CDP 对象就永久失效。
     // 此时必须停掉看门狗，否则会像下面日志那样每 6 秒对死会话重试一次，刷屏且掩盖真实错误。
     const markDead = (reason: string) => {
@@ -957,9 +1106,96 @@ export async function executeDeviceRun(
       const frame = Buffer.from(payload.data, 'base64')
       lastFrameAt = Date.now()
       frameCount++
-      recorder?.push(frame)
+      // 录屏始终用 screencast 帧（连续、尺寸稳定），保证 mp4 质量。
+      //
+      // 前台帧源策略：
+      //  - 非高清模式：screencast 帧直接广播。
+      //  - 高清模式空闲：不广播 screencast，只由 captureScreenshot 高清帧驱动前台，
+      //    避免 1x/2x 交替导致文字闪烁。
+      //  - 高清模式交互中：高清抓帧会让路给输入，此时必须临时广播 screencast 帧，
+      //    否则拖动/滚动的 300ms 静默期内画面完全冻结，表现为上下滑动卡顿。
+      //    交互期间不会抓高清帧，所以不存在两种清晰度交替；松手后补抓一帧即刻恢复清晰。
+      const inputActive = HIRES_ENABLED && isInputActive(run.id, deviceIdx)
+      recorder?.push(frame, !HIRES_ENABLED || inputActive)
+      // 变化驱动：screencast 只在画面实际变化时推帧（静止页面 Chrome 不发帧）。
+      // 用它当"变化信号"即时触发高清抓帧，避免无脑定时盲抓：
+      //  - 画面静止 → 没有 screencast 帧 → 不抓、不传、不重绘（省算力 + 无闪烁）
+      //  - 画面变化 → 立刻抓一帧 2x 推前台
+      if (HIRES_ENABLED && frameMode === 'active' && !sessionDead) {
+        const h = frameHash(frame)
+        if (h !== lastScreencastHash) {
+          lastScreencastHash = h
+          // 交互期间不抓（避免编码阻塞输入），交给交互结束后的补抓 + 兜底心跳
+          if (!isInputActive(run.id, deviceIdx)) void captureHiResFrame()
+        }
+      }
       session?.cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {})
     })
+
+    /**
+     * 抓一帧设备物理像素图（受 DPR 上限约束，默认 2x）推给前台。
+     * 用忙标记防止上一帧还在编码时叠加下一次请求，10 路并发时尤其重要。
+     * 交互窗口内跳过抓帧：画面冻结在末帧（静止不闪），输入走 CDP 串行队列不被编码阻塞；
+     * 静默期结束自动恢复。单一高清帧源，不再混入 screencast 1x 帧，杜绝清晰度跳变闪烁。
+     */
+    const captureHiResFrame = async (force = false) => {
+      if (hiResBusy || sessionDead || !session || frameMode === 'paused') return
+      // 节流：变化驱动可能是高帧率 screencast 连发，按 HIRES_INTERVAL 限制抓帧频率，避免 CDP 追赶。
+      // force=true 用于交互结束后立即补一帧，跳过节流但不跳过"交互中"保护。
+      const now = Date.now()
+      if (!force && now - lastHiResAt < HIRES_INTERVAL) return
+      if (isInputActive(run.id, deviceIdx)) {
+        // 交互期间让路（编码会阻塞输入）。安排静默期后补抓一帧，避免画面停在旧帧。
+        if (!afterInputTimer) {
+          afterInputTimer = setTimeout(() => {
+            afterInputTimer = null
+            void captureHiResFrame(true)
+          }, INPUT_QUIET_MS + 50)
+        }
+        return
+      }
+      lastHiResAt = now
+      hiResBusy = true
+      const activeCdp = session.cdp
+      // 与输入共享队列：排队期间若来了点击，isInputActive 会变 true，轮到抓帧时二次校验跳过。
+      void enqueueCdp(inputKey(run.id, deviceIdx), async () => {
+        try {
+          // 排队期间若来了点击/策略切换，轮到抓帧时跳过（finally 仍会重置忙标记）
+          if (isInputActive(run.id, deviceIdx) || sessionDead || frameMode === 'paused') return
+          const shot = await activeCdp.send('Page.captureScreenshot', {
+            format: 'jpeg', quality: SCREENCAST_QUALITY, fromSurface: true, captureBeyondViewport: false,
+          }) as { data?: string }
+          if (shot.data && !sessionDead) {
+            // 不做帧指纹去重：游戏画面持续变化，去重几乎不命中、收益趋近于零，
+            // 且采样 hash 可能把小元素变化误判为静止而跳过该刷的帧。
+            // 抓到的高清帧一律广播；末帧缓存也随之更新，新订阅者立刻拿到当前画面。
+            broadcastFrame(run.id, deviceIdx, Buffer.from(shot.data, 'base64'))
+            hiResFrames++
+            lastFrameAt = Date.now()
+          }
+        } catch (e: any) {
+          // captureScreenshot 在页面导航瞬间可能失败，忽略；下一轮会重试
+        } finally {
+          hiResBusy = false
+        }
+      }).catch(() => { hiResBusy = false })
+    }
+
+    /**
+     * 高清抓帧兜底心跳：只在有人观看（active）时运行。
+     * 画面变化由 screencast 回调即时触发（真正的增量来源），这里只低频兜底，
+     * 防止页面完全静止不发 screencast 帧时首帧缺失或交互后画面停滞。
+     */
+    const syncHiResTimer = () => {
+      const want = HIRES_ENABLED && frameMode === 'active' && !sessionDead
+      if (want && !hiResTimer) {
+        void captureHiResFrame(true)
+        hiResTimer = setInterval(() => void captureHiResFrame(), HIRES_FALLBACK_INTERVAL)
+      } else if (!want && hiResTimer) {
+        clearInterval(hiResTimer)
+        hiResTimer = null
+      }
+    }
 
     // everyNthFrame 只能在 startScreencast 时指定，切换档位必须先 stop 再 start。
     // 串行化切换：两个订阅事件接连到达时，后一次总按最新的 viewers 重算，避免交错后停在错误档位。
@@ -980,9 +1216,13 @@ export async function executeDeviceRun(
         }
         lastFrameAt = Date.now()
         restarting = false
+        // 前景切到实时时启动 3x 抓帧；切到稀疏/暂停时停掉，避免无人观看还烧 CPU
+        syncHiResTimer()
         emitEvent(run, dr, deviceIdx, {
           ts: Date.now(), level: 'info', type: 'frame_mode',
-          text: `帧策略：${desired === 'active' ? '实时（有观看者）' : desired === 'sparse' ? '稀疏（无观看者，保留录屏）' : '暂停（无观看者且未录制）'}`,
+          // 用生效 DPR 而非硬编码 3x：hiResDprCap=2 时实际抓的是 2x，
+          // 旧文案会让人以为前台跑在 3x，和配置/实测日志对不上。
+          text: `帧策略：${desired === 'active' ? (HIRES_ENABLED ? `实时 ${effDpr(device)}x 高清（有观看者）` : '实时（有观看者）') : desired === 'sparse' ? '稀疏（无观看者，保留录屏）' : '暂停（无观看者且未录制）'}`,
         })
       }).catch((e: any) => {
         console.error(`[screencast] 切换帧策略失败 run=${runId} idx=${deviceIdx}: ${e?.message || e}`)
@@ -1011,6 +1251,9 @@ export async function executeDeviceRun(
     await startFrameStream(2)
     streamStarted = true
     lastFrameAt = Date.now()
+    // 初始就有人观看时（设备墙已打开），frameMode 已是 active 但 applyFrameMode 的
+    // 早退条件不会执行，这里显式启动高清抓帧。
+    syncHiResTimer()
     if (viewers === 0) scheduleIdle()
 
     // 看门狗：页面导航 / 渲染卡顿时 CDP 会停止发帧且不自愈，帧停滞就重发 startScreencast。
@@ -1042,9 +1285,11 @@ export async function executeDeviceRun(
     }))
     dr.actualViewport = actual
     const configured = device.descriptor.viewport
+    const capped = effDpr(device)
+    const capNote = capped < (device.descriptor.deviceScaleFactor || 1) ? `（DPR 上限 ${capped}x）` : ''
     emitEvent(run, dr, deviceIdx, {
       ts: Date.now(), level: 'info', type: 'viewport',
-      text: `配置 ${configured.width}×${configured.height} @${device.descriptor.deviceScaleFactor}x ｜ 实测 ${actual.width}×${actual.height} @${actual.dpr}x`,
+      text: `配置 ${configured.width}×${configured.height} @${capped}x${capNote} ｜ 实测 ${actual.width}×${actual.height} @${actual.dpr}x`,
     })
 
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
@@ -1059,6 +1304,12 @@ export async function executeDeviceRun(
     const videoKey = await recorder.finish(artifactKey(runId, deviceIdx, 'video.mp4'))
     if (videoKey) dr.videoKey = videoKey
     dr.status = 'ok'
+    if (HIRES_ENABLED && hiResFrames > 0) {
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'info', type: 'info',
+        text: `高清画面：推送 ${hiResFrames} 帧图像（变化驱动抓帧，抓到即推）`,
+      })
+    }
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'done', text: '设备运行完成' })
   } catch (err: any) {
     dr.status = 'failed'
@@ -1066,6 +1317,8 @@ export async function executeDeviceRun(
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
     recorder?.abort()
   } finally {
+    if (hiResTimer) { clearInterval(hiResTimer); hiResTimer = null }
+    if (afterInputTimer) { clearTimeout(afterInputTimer); afterInputTimer = null }
     if (watchdog) clearInterval(watchdog)
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
     if (onViewers) { bus.off(viewerTopic(runId, deviceIdx), onViewers); onViewers = null }

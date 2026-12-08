@@ -8,6 +8,8 @@ const props = defineProps<{
   /** 运行是否仍在进行：只有进行中才允许画面点击接管 */
   active?: boolean
 }>()
+/** 单设备「日志」按钮：上抛设备序号，由页面切到日志 tab 并定位 */
+const emit = defineEmits<{ openLogs: [deviceIdx: number] }>()
 
 /** 批量旋转：统一把所有窗口切到横屏或恢复竖屏（每个窗口的 CDP 视口独立设置） */
 const canvases = ref<Array<{ setRotated: (v: boolean) => Promise<boolean> } | null>>([])
@@ -44,6 +46,7 @@ defineExpose({ batchRotate, batchBusy })
           :actual-viewport="d.actualViewport"
           :screenshots="d.screenshots"
           :active="active"
+          @open-logs="(idx: number) => emit('openLogs', idx)"
         />
       </div>
     </div>
