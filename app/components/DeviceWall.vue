@@ -46,6 +46,7 @@ defineExpose({ batchRotate, batchBusy })
           :actual-viewport="d.actualViewport"
           :screenshots="d.screenshots"
           :active="active"
+          :device-status="d.status"
           @open-logs="(idx: number) => emit('openLogs', idx)"
         />
       </div>

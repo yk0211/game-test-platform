@@ -7,6 +7,10 @@ node_modules
 .nitro
 .data
 
+# CodeGraph 本地索引/daemon 文件（含 daemon.sock）不进构建上下文：
+# archive/tar 无法打包 socket，且索引只在本机使用
+.codegraph
+
 # 运行时数据与本地配置
 data
 .env

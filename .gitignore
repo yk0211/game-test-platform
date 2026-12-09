@@ -8,3 +8,4 @@ data/*
 !data/.gitkeep
 .env
 .DS_Store
+.codegraph

@@ -9,9 +9,9 @@ import type { CreateRunInput, RunRecord, DeviceRun } from '#shared/types'
  */
 export const queue = new PQueue({ concurrency: 10 })
 
-/** 每个设备画像展开的窗口数：默认 4，范围 1–10，总窗口数硬上限 10 */
+/** 每个设备画像展开的窗口数：默认 1，范围 1–10，总窗口数硬上限 10 */
 function resolveInstances(raw: number | undefined): number {
-  if (raw === undefined) return 4
+  if (raw === undefined) return 1
   const n = Number(raw)
   if (!Number.isInteger(n) || n < 1 || n > 10) throw new Error('每设备窗口数需在 1–10 之间')
   return n
@@ -28,7 +28,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   if (!selected.length) throw new Error('未选择任何有效设备')
 
   const instances = resolveInstances(input.instances)
-  // 选 1 台设备 × 4 窗口 = 4 个真正独立的会话（各自独立 Chrome 进程 + Context），互不污染
+  // 选 1 台设备 × 1 窗口 = 1 个真正独立的会话（各自独立 Chrome 进程 + Context），互不污染
   const expanded = selected.flatMap(device =>
     Array.from({ length: instances }, (_, instanceIndex) => ({ device, instanceIndex })),
   )

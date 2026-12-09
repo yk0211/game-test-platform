@@ -121,7 +121,7 @@ Notes:
 ## Usage flow
 
 1. **Add a game** on the home page: paste the URL of the game under test (Cocos 2.x/3.x or plain H5; must be anonymously reachable).
-2. **Select devices** in the search box (up to 10 profiles, iPhone models sorted newest-first). Set **windows per device** (default 4, range 1–10). Total windows are capped at 10 — e.g. 1 device × 4 windows = 4 independent windows; 2 × 4 = 8.
+2. **Select devices** in the search box (up to 10 profiles, iPhone models sorted newest-first). Set **windows per device** (default 1, range 1–10). Total windows are capped at 10 — e.g. 1 device × 1 window = 1 independent window; 2 × 4 = 8.
 3. Pick a **test case** (create one under the game's "Manage" page if needed) and click **Start run**.
 4. On the run page, the **Device wall** tab shows every window. Click/tap the picture, swipe to scroll, or use the text input at the bottom to type into the game — all forwarded live to that browser session.
 5. Use **Screenshot** / **Record** buttons under each window to capture on demand. Results appear in the **Report** tab.

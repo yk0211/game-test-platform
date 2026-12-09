@@ -29,7 +29,7 @@ async function logout() {
         <nav class="nav__links" aria-label="主导航">
           <NuxtLink to="/" class="nav__link" @click="navOpen = false">发起运行</NuxtLink>
           <NuxtLink to="/runs" class="nav__link" @click="navOpen = false">运行历史</NuxtLink>
-          <NuxtLink v-if="user?.role === 'admin'" to="/games/manage" class="nav__link" @click="navOpen = false">游戏管理</NuxtLink>
+          <NuxtLink to="/games/manage" class="nav__link" @click="navOpen = false">游戏管理</NuxtLink>
           <NuxtLink v-if="user?.role === 'admin'" to="/users/manage" class="nav__link" @click="navOpen = false">成员管理</NuxtLink>
         </nav>
 

@@ -137,7 +137,7 @@ export interface CreateRunInput {
   gameId: string
   caseId: string
   deviceIds: string[]
-  /** 每个设备画像开几个独立窗口，默认 4，范围 1–10；总窗口数不超过 10 */
+  /** 每个设备画像开几个独立窗口，默认 1，范围 1–10；总窗口数不超过 10 */
   instances?: number
 }
 

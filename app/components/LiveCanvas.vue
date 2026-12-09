@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import type { DeviceStatus } from '#shared/types'
+
 /** 单设备实时画面 + 点击坐标映射 + 用户手动截图/录屏 */
 const props = defineProps<{
   runId: string
@@ -11,6 +13,8 @@ const props = defineProps<{
   screenshots?: string[]
   /** 运行是否进行中：只有进行中才允许点击画面/发送按键进行接管 */
   active?: boolean
+  /** 单设备状态：运行整体未结束时，个别设备也可能已收尾 */
+  deviceStatus?: DeviceStatus
 }>()
 
 const runId = computed(() => props.runId)
@@ -32,9 +36,19 @@ const getBackingSize = (): { width: number; height: number } | null => {
 }
 const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
 
+/** 单设备已收尾（ok/failed）后不再允许从设备墙进入该设备日志 */
+const deviceEnded = computed(() =>
+  props.deviceStatus === 'ok' || props.deviceStatus === 'failed' ||
+  status.value === 'ok' || status.value === 'failed'
+)
+const canOpenLogs = computed(() => props.active && !deviceEnded.value)
+
 /** 点击「日志」：通知父组件切到日志 tab 并定位到本设备 */
 const emit = defineEmits<{ openLogs: [deviceIdx: number] }>()
-function openLogs() { emit('openLogs', deviceIdx.value) }
+function openLogs() {
+  if (!canOpenLogs.value) return
+  emit('openLogs', deviceIdx.value)
+}
 
 /** 挂载即用最后一张已落盘截图垫底（多为设备墙手动捕获）；实时帧/回放末帧随后覆盖 */
 onMounted(() => {
@@ -455,7 +469,12 @@ async function finishTest() {
         title="完全离线，不发网络请求"
         @click="setNetwork('offline')"
       >断线</button>
-      <button class="btn btn--secondary btn--sm" title="查看本设备 Console 日志" @click="openLogs">日志</button>
+      <button
+        class="btn btn--secondary btn--sm"
+        :disabled="!canOpenLogs"
+        :title="canOpenLogs ? '查看本设备 Console 日志' : '当前设备已结束，无法查看日志'"
+        @click="openLogs"
+      >日志</button>
       <button v-if="active" class="btn btn--danger btn--sm" @click="finishTest">结束</button>
     </div>
     <div v-if="toast" class="tile__tip">{{ toast }}</div>

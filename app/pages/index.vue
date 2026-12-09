@@ -13,8 +13,8 @@ const casesForGame = computed(() => (allCases.value || [])
 const selectedGameId = ref('')
 const selectedCaseId = ref('')
 const selectedDeviceIds = ref<string[]>([])
-/** 每个设备画像开几个独立窗口：默认 4，范围 1–10，总窗口数上限 10 */
-const instances = ref(4)
+/** 每个设备画像开几个独立窗口：默认 1，范围 1–10，总窗口数上限 10 */
+const instances = ref(1)
 const submitting = ref(false)
 const toast = ref('')
 const totalInstances = computed(() => selectedDeviceIds.value.length * instances.value)
