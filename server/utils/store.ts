@@ -156,6 +156,20 @@ export function listRuns(ownerId: string): RunRecord[] {
   return list.sort((a, b) => b.createdAt - a.createdAt)
 }
 
+/** 统计用户活跃实例：queued/running 运行中 pending/running 的设备 */
+export function countActiveInstancesForUser(ownerId: string): number {
+  return listRuns(ownerId)
+    .filter(run => run.status === 'queued' || run.status === 'running')
+    .reduce((total, run) => total + run.devices.filter(d => d.status === 'pending' || d.status === 'running').length, 0)
+}
+
+/** 统计全局活跃实例 */
+export function countActiveInstances(): number {
+  return listRuns('*')
+    .filter(run => run.status === 'queued' || run.status === 'running')
+    .reduce((total, run) => total + run.devices.filter(d => d.status === 'pending' || d.status === 'running').length, 0)
+}
+
 /** 供 startup 插件重置残留任务：遍历所有用户目录 */
 export function markAllInterrupted(): number {
   let n = 0

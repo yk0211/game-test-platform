@@ -25,12 +25,13 @@ Four independent windows from one `iPhone 17 Pro Max` profile, running side by s
 ```
 Browser ──HTTP/WS──> Nuxt 4 (single process)
                        │  UI + API + p-queue + WebSocket hub + JSON store
-                       ├─ CDP ─> browserless-1  (Chrome, device idx 0,2,4...)
-                       ├─ CDP ─> browserless-2  (Chrome, device idx 1,3,5...)
+                       ├─ CDP ─> browserless-1  (warm Chrome, up to 6 contexts)
+                       ├─ CDP ─> browserless-2  (warm Chrome, up to 6 contexts)
+                       ├─ CDP ─> browserless-3  (warm Chrome, up to 6 contexts)
                        └─ S3  ─> rustfs         (screenshots / recordings)
 ```
 
-Each device window is an independent `connectOverCDP` session with its own Chrome process and browser context. Device indices are distributed across the two Browserless containers in round-robin fashion, so one container failing does not take down every window.
+Three warm Chrome instances form a context pool; each holds up to 6 isolated contexts. Tasks are assigned to the least-loaded instance, with a global cap of 18 active instances and per-user cap of 6. The only live frame source is `Page.startScreencast`; it is never mixed with `captureScreenshot`.
 
 ## Tech stack
 
@@ -121,7 +122,7 @@ Notes:
 ## Usage flow
 
 1. **Add a game** on the home page: paste the URL of the game under test (Cocos 2.x/3.x or plain H5; must be anonymously reachable).
-2. **Select devices** in the search box (up to 10 profiles, iPhone models sorted newest-first). Set **windows per device** (default 1, range 1–10). Total windows are capped at 10 — e.g. 1 device × 1 window = 1 independent window; 2 × 4 = 8.
+2. **Select devices** in the search box (iPhone models sorted newest-first). Set **windows per device** (default 1, range 1–6). Each user can create at most 6 instances per run and have at most 6 active; the global cap is 18 — e.g. 1 device × 1 window = 1 instance; 2 × 3 = 6 reaches the per-user limit.
 3. Pick a **test case** (create one under the game's "Manage" page if needed) and click **Start run**.
 4. On the run page, the **Device wall** tab shows every window. Click/tap the picture, swipe to scroll, or use the text input at the bottom to type into the game — all forwarded live to that browser session.
 5. Use **Screenshot** / **Record** buttons under each window to capture on demand. Results appear in the **Report** tab.
@@ -134,9 +135,9 @@ Selecting one device profile with N windows creates N independent browser sessio
 
 | Layer | Isolation |
 |---|---|
-| Process | Each window launches its own Chrome process — a crash affects only that window |
+| Process | Three warm Chrome instances, up to 6 contexts each — a crash affects only that instance |
 | Data | Each window has its own browser context — cookies / localStorage / login state are separate |
-| Container | Windows are distributed round-robin across the two Browserless containers |
+| Container | Windows are assigned to the least-loaded of three Browserless containers |
 | Control | Frame streams, tap/swipe/key and finish signals are all routed by `deviceIdx` |
 
 The only shared component is the Node web process, which merely forwards messages and holds no browser state.

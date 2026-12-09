@@ -1,20 +1,56 @@
-/** Nitro 启动钩子：确保 RustFS bucket 存在；重置上次进程残留的运行任务
- *  markAllInterrupted / ensureBucket 由 Nitro 从 server/utils 自动导入
+/** Nitro 启动钩子：各步骤独立执行，避免外部服务慢/故障拖垮其它初始化。
+ *  markAllInterrupted / ensureBucket 等由 Nitro 从 server/utils 自动导入
  */
-export default defineNitroPlugin(async () => {
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+async function ensureBucketWithRetry(retries = 5, delayMs = 2000): Promise<void> {
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      await ensureBucket()
+      return
+    } catch (err) {
+      lastErr = err
+      if (attempt < retries) {
+        console.warn(`[startup] RustFS 尚未就绪（${attempt}/${retries}），${delayMs}ms 后重试`)
+        await sleep(delayMs)
+      }
+    }
+  }
+  console.error('[startup] 确保 RustFS bucket 失败（web 继续启动）：', lastErr)
+}
+
+export default defineNitroPlugin(async (nitroApp) => {
+  // 不依赖外部服务，必须最先执行
   try {
-    // 用 ADMIN_PASSWORD 创建/校准 admin 密码（幂等）
-    ensureAdmin()
-
-    // 幂等补齐主流设备预设（seed 不依赖 RustFS，放在 bucket 初始化前）
-    const seeded = seedDevicePresets()
-    if (seeded > 0) console.log(`[startup] 已补齐 ${seeded} 个主流设备预设`)
-
-    await ensureBucket()
     const n = markAllInterrupted()
     if (n > 0) console.log(`[startup] 已将 ${n} 个残留运行标记为 interrupted`)
   } catch (err) {
-    // RustFS 暂时不可达不应阻止 web 启动，运行时上传会再报错
-    console.error('[startup] 初始化失败（RustFS 可能未就绪）：', err)
+    console.error('[startup] 重置残留运行失败：', err)
   }
+
+  try {
+    ensureAdmin()
+  } catch (err) {
+    console.error('[startup] admin 初始化失败：', err)
+  }
+
+  try {
+    const seeded = seedDevicePresets()
+    if (seeded > 0) console.log(`[startup] 已补齐 ${seeded} 个主流设备预设`)
+  } catch (err) {
+    console.error('[startup] 补齐设备预设失败：', err)
+  }
+
+  await ensureBucketWithRetry()
+
+  try {
+    await initBrowserPool()
+  } catch (err) {
+    console.error('[startup] 浏览器池初始化失败（任务获取时会重试）：', err)
+  }
+
+  nitroApp.hooks.hook('close', () => {
+    void shutdownBrowserPool()
+  })
 })

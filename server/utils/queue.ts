@@ -1,19 +1,22 @@
 import PQueue from 'p-queue'
-import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser } from './store'
+import { browserPoolCapacity } from './browser-pool'
+import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
 import { executeDeviceRun } from './runner'
-import type { CreateRunInput, RunRecord, DeviceRun } from '#shared/types'
+import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun } from '#shared/types'
 
 /**
- * 内存队列：并发硬上限 = 10 个设备槽。
+ * 内存队列：并发上限 = 3 个 Chrome × 6 Context = 18。
  * 用 p-queue 而非 BullMQ，代价是进程重启后 queued/running 任务丢失（由 startup 插件标记 interrupted）。
  */
-export const queue = new PQueue({ concurrency: 10 })
+export const queue = new PQueue({ concurrency: Math.max(1, browserPoolCapacity()) })
 
-/** 每个设备画像展开的窗口数：默认 1，范围 1–10，总窗口数硬上限 10 */
+/** 每个设备画像展开的窗口数：默认 1，范围 1–6 */
 function resolveInstances(raw: number | undefined): number {
   if (raw === undefined) return 1
   const n = Number(raw)
-  if (!Number.isInteger(n) || n < 1 || n > 10) throw new Error('每设备窗口数需在 1–10 之间')
+  if (!Number.isInteger(n) || n < 1 || n > MAX_INSTANCES_PER_RUN) {
+    throw new Error(`每设备窗口数需在 1–${MAX_INSTANCES_PER_RUN} 之间`)
+  }
   return n
 }
 
@@ -28,12 +31,24 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   if (!selected.length) throw new Error('未选择任何有效设备')
 
   const instances = resolveInstances(input.instances)
-  // 选 1 台设备 × 1 窗口 = 1 个真正独立的会话（各自独立 Chrome 进程 + Context），互不污染
+  // 一个实例 = 一个隔离 Context，多个 Context 共享少量常驻 Chrome
   const expanded = selected.flatMap(device =>
     Array.from({ length: instances }, (_, instanceIndex) => ({ device, instanceIndex })),
   )
-  if (expanded.length > 10) {
-    throw new Error(`总窗口数 ${expanded.length} 超过上限 10（${selected.length} 台 × ${instances} 窗口）`)
+  if (expanded.length > MAX_INSTANCES_PER_RUN) {
+    throw new Error(`单次最多创建 ${MAX_INSTANCES_PER_RUN} 个实例，当前 ${selected.length} 台 × ${instances} 窗口 = ${expanded.length}`)
+  }
+  const activeForUser = countActiveInstancesForUser(ownerId)
+  if (activeForUser + expanded.length > MAX_ACTIVE_INSTANCES_PER_USER) {
+    throw new Error(
+      `活跃实例已达上限：当前 ${activeForUser} 个，本次需 ${expanded.length} 个，最多 ${MAX_ACTIVE_INSTANCES_PER_USER} 个；请等待现有运行结束`,
+    )
+  }
+  const activeTotal = countActiveInstances()
+  if (activeTotal + expanded.length > MAX_TOTAL_ACTIVE_INSTANCES) {
+    throw new Error(
+      `系统活跃实例已达上限：当前 ${activeTotal} 个，本次需 ${expanded.length} 个，最多 ${MAX_TOTAL_ACTIVE_INSTANCES} 个；请稍后重试`,
+    )
   }
 
   const run: RunRecord = {

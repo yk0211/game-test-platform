@@ -65,14 +65,7 @@ export class FrameRecorder {
     })
   }
 
-  /**
-   * 接收一帧 JPEG：按需广播给设备墙，再按需喂给编码器。
-   *
-   * @param broadcast 是否把这一帧推给前台。高清模式下必须为 false：
-   *   screencast 是 1x CSS 帧，若与 captureScreenshot 的 2x/3x 帧交替广播，
-   *   canvas 会在两种清晰度之间反复重绘，表现为文字持续闪烁。
-   *   末帧缓存由高清帧自己更新，关闭广播不会让新订阅者黑屏。
-   */
+  /** 接收一帧 screencast JPEG：广播给设备墙，同时按需喂给编码器。 */
   push(frame: Buffer, broadcast = true): void {
     if (this.finished) return
     if (broadcast) {

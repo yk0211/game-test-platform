@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Game, DeviceProfile, TestCase, CreateRunInput, DeviceCategory } from '#shared/types'
+import { MAX_INSTANCES_PER_RUN, type Game, type DeviceProfile, type TestCase, type CreateRunInput, type DeviceCategory } from '#shared/types'
 
 const { data: games, refresh: refreshGames } = await useFetch<Game[]>('/api/games')
 const { data: devices } = await useFetch<DeviceProfile[]>('/api/devices')
@@ -13,12 +13,12 @@ const casesForGame = computed(() => (allCases.value || [])
 const selectedGameId = ref('')
 const selectedCaseId = ref('')
 const selectedDeviceIds = ref<string[]>([])
-/** 每个设备画像开几个独立窗口：默认 1，范围 1–10，总窗口数上限 10 */
+/** 每个设备画像开几个独立窗口：默认 1，范围 1–6，单次总实例数上限 6 */
 const instances = ref(1)
 const submitting = ref(false)
 const toast = ref('')
 const totalInstances = computed(() => selectedDeviceIds.value.length * instances.value)
-const overLimit = computed(() => totalInstances.value > 10)
+const overLimit = computed(() => totalInstances.value > MAX_INSTANCES_PER_RUN)
 const selectedGameName = computed(() => games.value?.find(g => g.id === selectedGameId.value)?.name || '未选择')
 const selectedCaseName = computed(() => casesForGame.value.find(c => c.id === selectedCaseId.value)?.name || '未选择')
 const previewWindows = computed(() => Array.from({ length: Math.min(Math.max(totalInstances.value, 0), 10) }, (_, i) => i))
@@ -116,12 +116,12 @@ async function startRun() {
     toast.value = '请选择游戏、用例和至少一台设备'
     return
   }
-  if (!Number.isInteger(instances.value) || instances.value < 1 || instances.value > 10) {
-    toast.value = '每设备窗口数需在 1–10 之间'
+  if (!Number.isInteger(instances.value) || instances.value < 1 || instances.value > MAX_INSTANCES_PER_RUN) {
+    toast.value = `每设备窗口数需在 1–${MAX_INSTANCES_PER_RUN} 之间`
     return
   }
   if (overLimit.value) {
-    toast.value = `总窗口数 ${totalInstances.value} 超过上限 10（${selectedDeviceIds.value.length} 台 × ${instances.value} 窗口）`
+    toast.value = `单次最多创建 ${MAX_INSTANCES_PER_RUN} 个实例，当前 ${selectedDeviceIds.value.length} 台 × ${instances.value} 窗口 = ${totalInstances.value}`
     return
   }
   submitting.value = true
@@ -178,7 +178,7 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
       <div class="grid">
         <div class="hero-text">
           <div class="page-kicker">多设备并行测试</div>
-          <h1>一次配置，10 台设备同时跑</h1>
+          <h1>一次配置，6 台设备同时跑</h1>
           <p class="lead">选择游戏、用例和设备，启动相互独立的浏览器窗口。画面实时回传，随时点击接管。</p>
           <div class="row">
             <a href="#config" class="btn btn--secondary">配置运行</a>
@@ -279,12 +279,12 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
         <div class="row" style="align-items: flex-end">
           <div class="field" style="max-width: 100px">
             <label for="inst">每设备窗口数</label>
-            <input id="inst" v-model.number="instances" type="number" min="1" max="10" />
+            <input id="inst" v-model.number="instances" type="number" min="1" :max="MAX_INSTANCES_PER_RUN" />
           </div>
           <span class="hint" :class="{ 'hint--error': overLimit }" style="padding-bottom: 12px">
             {{ overLimit
-              ? `当前共 ${totalInstances} 个窗口，超过上限 10，请减少设备数或每设备窗口数`
-              : '每台设备 1–10 个窗口，总窗口数上限 10' }}
+              ? `当前共 ${totalInstances} 个实例，超过单次上限 ${MAX_INSTANCES_PER_RUN}，请减少设备数或每设备窗口数`
+              : `每台设备 1–${MAX_INSTANCES_PER_RUN} 个窗口，单次总实例数上限 ${MAX_INSTANCES_PER_RUN}；累计活跃实例上限 ${MAX_INSTANCES_PER_RUN}` }}
           </span>
         </div>
         <div class="card__foot">

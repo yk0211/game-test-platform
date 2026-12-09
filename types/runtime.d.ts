@@ -4,7 +4,10 @@ declare module 'nuxt/schema' {
     dataDir: string
     recordingEnabled: boolean
     browserlessEndpoint: string
+    browserlessEndpoints: string
     browserlessToken: string
+    contextsPerChrome: number
+    browserHealthIntervalMs: number
     s3Endpoint: string
     s3Bucket: string
     s3AccessKey: string

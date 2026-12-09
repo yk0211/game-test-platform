@@ -399,7 +399,7 @@ FIXED_COMPOSE="$DEPLOY/compose.yaml.fixed.$$"
 awk -v img="$WEB_SRC" '
   /^services:[[:space:]]*$/ { in_services=1; print; next }
   in_services && /^[^[:space:]#]/ { in_services=0 }
-  # 服务定义行可能是 "  browserless-1: &bl" / "  browserless-2: { <<: *bl }"，
+  # 服务定义行可能是 "  browserless-1: &bl" / "  browserless-2: { <<: *bl }" / "  browserless-3: { <<: *bl }"，
   # 冒号后带锚点/合并语法，不能用 :[[:space:]]*$ 收尾，否则匹配不上导致 in_web 残留、
   # 把后续服务的 image 也改成 web 镜像（browserless 跑成 web → CDP 握手超时）。
   in_services && /^  [A-Za-z0-9_-]+:/ {

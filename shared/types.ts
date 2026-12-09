@@ -132,12 +132,17 @@ export interface RunRecord {
   error?: string
 }
 
+/** 实例配额：单用户单次 6 个、累计活跃 6 个；全局活跃 18 个（3 Chrome × 6 Context） */
+export const MAX_INSTANCES_PER_RUN = 6
+export const MAX_ACTIVE_INSTANCES_PER_USER = 6
+export const MAX_TOTAL_ACTIVE_INSTANCES = 18
+
 /** 创建运行请求体 */
 export interface CreateRunInput {
   gameId: string
   caseId: string
   deviceIds: string[]
-  /** 每个设备画像开几个独立窗口，默认 1，范围 1–10；总窗口数不超过 10 */
+  /** 每个设备画像开几个独立窗口，默认 1，范围 1–6；单次总实例数不超过 6 */
   instances?: number
 }
 

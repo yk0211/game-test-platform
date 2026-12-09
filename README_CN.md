@@ -25,12 +25,13 @@
 ```
 浏览器 ──HTTP/WS──> Nuxt 4（单进程）
                       │  UI + API + p-queue + WebSocket Hub + JSON 存储
-                      ├─ CDP ─> browserless-1  (Chrome，设备序号 0,2,4...)
-                      ├─ CDP ─> browserless-2  (Chrome，设备序号 1,3,5...)
+                      ├─ CDP ─> browserless-1  (常驻 Chrome，最多 6 Context)
+                      ├─ CDP ─> browserless-2  (常驻 Chrome，最多 6 Context)
+                      ├─ CDP ─> browserless-3  (常驻 Chrome，最多 6 Context)
                       └─ S3  ─> rustfs         (截图 / 录屏)
 ```
 
-每个设备窗口是独立的 `connectOverCDP` 会话，各有独立 Chrome 进程和浏览器 Context。设备序号在两个 Browserless 容器间轮询分配，一个容器故障不会拖垮所有窗口。
+三个常驻 Chrome 实例组成浏览器池，每个实例承载最多 6 个隔离 Context。任务按负载分配到最空闲实例，全局最多 18 个活跃实例；单用户单次创建和累计活跃均为 6 个。画面帧源统一为 `Page.startScreencast`，不与 `captureScreenshot` 并发。
 
 ## 技术栈
 
@@ -122,7 +123,7 @@ sh import-images.sh gametest-migration-20261204-171434.tar.gz
 ## 使用流程
 
 1. 在首页**新增游戏**：填被测游戏 URL（Cocos 2.x/3.x 或普通 H5 均可，需可匿名访问）。
-2. 在搜索框**选择设备**（最多 10 个画像，iPhone 按新型号置顶）。设置**每设备窗口数**（默认 1，范围 1–10）。总窗口数上限 10——例如 1 台 × 1 窗口 = 1 个独立窗口；2 × 4 = 8。
+2. 在搜索框**选择设备**（iPhone 按新型号置顶）。设置**每设备窗口数**（默认 1，范围 1–6）。单次最多创建 6 个实例，每个账号累计活跃最多 6 个，全局最多 18 个——例如 1 台 × 1 窗口 = 1 个实例；2 × 3 = 6，已达单用户上限。
 3. 选**用例**（需要的话先在游戏「管理」页新建），点「启动运行」。
 4. 运行详情页「设备墙」标签显示每个窗口。点击画面、滑动滚动、或用底部输入框打字——都会实时转发到对应浏览器会话。
 5. 每个窗口下方的「截图 / 录屏」按钮按需抓取。结果在「报告」标签查看。
@@ -135,9 +136,9 @@ sh import-images.sh gametest-migration-20261204-171434.tar.gz
 
 | 层次 | 隔离方式 |
 |---|---|
-| 进程 | 每窗口独立 Chrome 进程，崩溃只影响自己 |
+| 进程 | 三个常驻 Chrome，每个承载最多 6 个 Context，故障只影响该实例上的任务 |
 | 数据 | 每窗口独立 Context，Cookie / localStorage / 登录态分开 |
-| 容器 | 窗口在两个 Browserless 容器间轮询分配 |
+| 容器 | 窗口按负载分配到三个 Browserless 容器之一 |
 | 控制 | 帧流、点击/滑动/按键、结束信号全部按 `deviceIdx` 路由 |
 
 唯一共享的是 Node Web 进程，它只转发消息，不持有浏览器状态。

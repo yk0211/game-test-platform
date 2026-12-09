@@ -255,7 +255,7 @@ fi
   echo
   echo "镜像清单:"
   echo "  web 镜像 tags:$WEB_TAGS"
-  echo "  $BROWSERLESS_IMAGE      (browserless-1 / browserless-2)"
+  echo "  $BROWSERLESS_IMAGE      (browserless-1 / browserless-2 / browserless-3)"
   echo "  $RUSTFS_IMAGE           (rustfs)"
   echo
   echo "文件清单:"

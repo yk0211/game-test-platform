@@ -32,10 +32,12 @@ services:
       # 录屏开关：默认关闭，只保留设备墙实时画面；需要 mp4 归档时设为 true
       NUXT_RECORDING_ENABLED: ${NUXT_RECORDING_ENABLED:-false}
       NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000
-      # 两台设备分散到两个独立 Browserless 容器：一个容器崩了不会拖垮另一台设备。
-      # 只有一台实例时把这里改成单端点即可。
-      NUXT_BROWSERLESS_ENDPOINTS: ${NUXT_BROWSERLESS_ENDPOINTS:-ws://browserless-1:3000,ws://browserless-2:3000}
+      # 三个常驻 Chrome 实例组成浏览器池：一个实例崩了只影响该实例上的 Context。
+      NUXT_BROWSERLESS_ENDPOINTS: ${NUXT_BROWSERLESS_ENDPOINTS:-ws://browserless-1:3000,ws://browserless-2:3000,ws://browserless-3:3000}
       NUXT_BROWSERLESS_TOKEN: ${BROWSERLESS_TOKEN}
+      # 3 个 Chrome × 6 Context = 18 个实例槽位
+      NUXT_CONTEXTS_PER_CHROME: ${NUXT_CONTEXTS_PER_CHROME:-6}
+      NUXT_BROWSER_HEALTH_INTERVAL_MS: ${NUXT_BROWSER_HEALTH_INTERVAL_MS:-10000}
       NUXT_S3_ENDPOINT: http://rustfs:9000
       NUXT_S3_BUCKET: ${S3_BUCKET:-gametest}
       NUXT_S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
@@ -50,7 +52,7 @@ services:
       - ../data:/app/data:Z
     cpus: "2"
     mem_limit: 2g
-    depends_on: [browserless-1, browserless-2, rustfs]
+    depends_on: [browserless-1, browserless-2, browserless-3, rustfs]
     networks: [internal, egress]         # egress：访问 LLM / 被测游戏
 
   browserless-1: &bl
@@ -63,8 +65,8 @@ services:
       # 本容器无 ports 映射、仅在 internal 网络内，无公网暴露，关闭鉴权是安全的。
       # 官方文档：不设 TOKEN 时所有端点均无鉴权。若将来要开鉴权，需改用带 token 的连接方案。
       # TOKEN: ${BROWSERLESS_TOKEN}
-      CONCURRENT: 5
-      QUEUE: 10
+      CONCURRENT: 6
+      QUEUE: 20
       # browserless v1（1.61.x）用 CONNECTION_TIMEOUT 控制会话空闲/连接超时，
       # 默认 60000ms —— 会话跑满 60 秒就会被 SIGKILL（日志可见 "Sending SIGKILL signal"），
       # 表现为画面定格、CDP 报 "Target page, context or browser has been closed"。
@@ -76,6 +78,7 @@ services:
     mem_limit: 12g
     networks: [internal, egress]
   browserless-2: { <<: *bl }
+  browserless-3: { <<: *bl }
 
   rustfs:
     image: docker.io/rustfs/rustfs:${RUSTFS_VERSION}   # 写全限定名，避免 Podman 短名歧义提示
