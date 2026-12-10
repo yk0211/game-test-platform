@@ -16,9 +16,19 @@ export default defineNuxtConfig({
     // 录屏开关：关闭后只保留设备墙实时画面，不启动 ffmpeg、不上传 mp4。
     // 运行时用 NUXT_RECORDING_ENABLED 覆盖（true/false，默认 false）。
     recordingEnabled: false,
-    // 设备 DPR 上限：把高 DPR 设备压到 2x，降低 canvas / screencast 压力。
+    // 设备 DPR：使用 3x 高清视口与 canvas backing store。
     // 运行时用 NUXT_HIRES_DPR_CAP 覆盖；0=不限制。
-    hiResDprCap: 2,
+    hiResDprCap: 3,
+    // 帧源：captureScreenshot 抓帧频率。3x 图编码较重，默认从 4fps 起步；
+    // 画面持续变化可升到 maxFrameFps，连续静止降到 sparseFps。
+    // 实时帧默认 JPEG：3x 单帧编码约 60ms，WebP 约 190ms（体积换延迟，不划算）。
+    // 截图在独立 CDP 会话上执行，输入延迟优先。
+    // 运行时用 NUXT_FRAME_FORMAT / NUXT_FRAME_QUALITY / NUXT_FRAME_FPS 等覆盖。
+    frameFormat: 'jpeg',
+    frameQuality: 78,
+    frameFps: 4,
+    maxFrameFps: 8,
+    sparseFps: 2,
     browserlessEndpoint: process.env.BROWSERLESS_ENDPOINT || 'ws://browserless-1:3000',
     // 三个 Browserless 端点组成常驻 Chrome 池；每个 Chrome 承载多个隔离 Context。
     browserlessEndpoints: process.env.BROWSERLESS_ENDPOINTS

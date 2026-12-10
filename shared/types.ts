@@ -103,6 +103,8 @@ export interface DeviceRun {
   deviceScaleFactor?: number
   /** 浏览器内实测视口（innerWidth/innerHeight/devicePixelRatio），用于校验设备模拟是否真的生效 */
   actualViewport?: { width: number; height: number; dpr: number }
+  /** 当前是否为横屏；由服务端 CDP 旋转后持久化，设备墙据此渲染 */
+  landscape?: boolean
   fpsP5?: number
   videoKey?: string
   /** 完整 console 日志产物 key（JSONL，落盘 RustFS）；无人观看期间不采集，故可能不存在 */
@@ -189,6 +191,7 @@ export type WsClientMessage =
 export type WsServerMessage =
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
+  | { type: 'rotation'; runId: string; deviceIdx: number; landscape: boolean }
   | { type: 'takeover_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; /** capture 成功时返回落盘的产物 key */ key?: string; /** copy 成功时返回设备内选中的文本 */ text?: string }
   /** 命令按钮执行回执：text 为 JS 表达式求值结果的 JSON 字符串（console.log 的输出走 event 通道） */
   | { type: 'command_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; text?: string; /** 失败诊断详情（如当前 frame URL 列表），不在工具栏直接铺开 */ details?: string[] }

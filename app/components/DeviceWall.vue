@@ -13,16 +13,17 @@ const emit = defineEmits<{ openLogs: [deviceIdx: number] }>()
 
 /** 批量旋转：统一把所有窗口切到横屏或恢复竖屏（每个窗口的 CDP 视口独立设置） */
 const canvases = ref<Array<{ setRotated: (v: boolean) => Promise<boolean> } | null>>([])
-const allRotated = ref(false)
+/** 全局布局状态由每路设备的服务端状态推导，不再单独维护 */
+const allRotated = computed(() => props.devices.length > 0 && props.devices.every(d => d.landscape === true))
 const batchBusy = ref(false)
 async function batchRotate() {
   if (!props.active || batchBusy.value || !canvases.value.length) return
   batchBusy.value = true
   const target = !allRotated.value
   try {
-    // 等每一路 CDP 回执：全部成功后才切换全局布局，避免某一路漏发/失败时状态假装已旋转。
+    // 等每一路 CDP 回执：只有全部成功才算完成；实际布局由服务端状态广播/轮询推导。
     const results = await Promise.all(canvases.value.map(c => c?.setRotated(target) ?? Promise.resolve(false)))
-    if (results.some(Boolean)) allRotated.value = target
+    if (results.some(ok => !ok)) console.warn(`[device-wall] 批量旋转未完成：${results.filter(ok => !ok).length} 路失败`)
   } finally {
     batchBusy.value = false
   }
@@ -47,6 +48,7 @@ defineExpose({ batchRotate, batchBusy })
           :screenshots="d.screenshots"
           :active="active"
           :device-status="d.status"
+          :landscape="d.landscape"
           @open-logs="(idx: number) => emit('openLogs', idx)"
         />
       </div>

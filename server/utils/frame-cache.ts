@@ -1,8 +1,8 @@
 import { bus, frameTopic } from './bus'
 
 /**
- * 每路设备的最近一帧 JPEG 缓存。
- * screencast 是纯实时流、服务端原本不重放，导致「运行结束后打开详情页」
+ * 每路设备的最近一帧图像缓存（JPEG 实时帧 / WebP 静态截图）。
+ * captureScreenshot 是主动抓帧、服务端原本不重放，导致「运行结束后打开详情页」
  * 或「容器重建后」订阅者收不到任何帧、设备墙黑屏。
  * 这里在广播帧时顺手存一份，新订阅时立即回放末帧。
  */
@@ -12,8 +12,8 @@ const lastHashes = new Map<string, number>()
 const MAX_ENTRIES = 300 // 上限保护：约 300 路末帧，超出淘汰最早的
 
 /**
- * 帧指纹：对 JPEG 字节均匀采样做 FNV-1a。
- * 全量 hash 一张 2x JPEG（约 100KB）在 10 路 × 5fps 下要扫 5MB/s，没必要；
+ * 帧指纹：对图像字节均匀采样做 FNV-1a。
+ * 全量 hash 一张 3x JPEG（约 300KB）在 10 路 × 8fps 下要扫 30MB/s，没必要；
  * 采样约 512 点已足够区分「画面变了」与「画面没变」，且把长度混进去避免采样碰撞。
  */
 export function frameHash(buf: Buffer): number {
@@ -31,7 +31,7 @@ export function frameHash(buf: Buffer): number {
 /**
  * 广播一帧并缓存为末帧（替代直接 bus.emit(frameTopic)）。
  *
- * @param dedupe 为 true 时启用帧指纹去重：画面静止（JPEG 字节不变）则跳过广播，
+ * @param dedupe 为 true 时启用帧指纹去重：画面静止（字节不变）则跳过广播，
  *               前端不会收到帧、canvas 不会重绘 —— 这就是"增量更新"在帧流上的落地：
  *               静止区域传输量与计算量趋近于零，同时消除重复重绘带来的视觉抖动。
  *               注意末帧缓存始终更新，新订阅者仍能立刻拿到当前画面。

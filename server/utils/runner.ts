@@ -3,9 +3,9 @@ import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
-import { broadcastFrame } from './frame-cache'
+import { broadcastFrame, frameHash } from './frame-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
-import { bus, eventTopic, statusTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
+import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { waitFinish } from './finish-signal'
@@ -16,7 +16,7 @@ import type { DeviceProfile, DeviceRun, RunEvent, RunRecord, WsClientMessage } f
 const cfg = useRuntimeConfig()
 
 /**
- * 生效 DPR：把高 DPR 设备压到上限，降低 canvas / screencast 开销与多实例帧率抖动。
+ * 生效 DPR：把高 DPR 设备压到上限，降低 captureScreenshot 编码开销与多实例帧率抖动。
  * 上限为 0/未配置时保留设备原始 DPR（真机模拟）。
  */
 function effDpr(device: DeviceProfile): number {
@@ -25,15 +25,31 @@ function effDpr(device: DeviceProfile): number {
   return cap > 0 ? Math.min(raw, cap) : raw
 }
 
-/** screencast 帧质量：统一使用高质量帧源，设备墙与录屏共用 */
-const SCREENCAST_QUALITY = 92
-/** 单张高清截图质量：用户点「截图」或旋转后抓帧时使用，不影响持续帧流 */
-const STILL_QUALITY = 90
+/**
+ * 统一帧源：Page.captureScreenshot。
+ * screencast 只输出 1x CSS 帧（DPR=3 时仍 402px 宽），拿不到真 3x 物理像素；
+ * captureScreenshot 按 surface 的 DPR 出图。实时帧用 JPEG：实测 3x 单帧
+ * JPEG 编码约 60ms、PNG 无损约 270ms，后者只用于低频截图/录屏归档。
+ */
+const FRAME_FORMAT = (cfg.frameFormat || 'jpeg') as 'jpeg' | 'webp'
+const FRAME_QUALITY = Number(cfg.frameQuality) || 78
+/** 有人观看 / 无人观看但需录屏时的抓帧频率 */
+const FRAME_FPS = Math.max(1, Number(cfg.frameFps) || 4)
+const SPARSE_FPS = Math.max(1, Number(cfg.sparseFps) || 2)
+/** 自适应上限：画面持续变化时可升到该帧率；实际仍受单帧编码耗时限制 */
+const MAX_FRAME_FPS = Math.max(FRAME_FPS, Number(cfg.maxFrameFps) || 12)
+/** 画面静止时降到该保底帧率，避免突然变化后要等太久才抓到第一帧 */
+const MIN_FRAME_FPS = SPARSE_FPS
 
 interface Session {
   context: BrowserContext
   page: Page
+  /** 输入 / 网络 / 视口控制用 */
   cdp: CDPSession
+  /** 截图专用会话：captureScreenshot 编码慢，独立出去避免与输入共用 CDP 队列造成点击延迟 */
+  captureCdp: CDPSession
+  /** 录屏专用会话：独立抓 PNG 无损帧，不与实时帧流互相占用 CDP 队列 */
+  recordCdp: CDPSession
   endpoint: string
   /** 只归还 Context；Chrome 实例由池拥有，任务不得关闭 */
   release: () => Promise<void>
@@ -57,6 +73,11 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     await context.addInitScript({ content: NET_GUARD_SOURCE })
     const page = await context.newPage()
     const cdp = await context.newCDPSession(page)
+    // 截图走独立会话：同 target 上第二条 CDP 通道，避免 Page.captureScreenshot 的编码
+    // 与 Input.dispatchTouchEvent 在同一条 session 上串行排队（表现为点击/拖拽延迟）。
+    const captureCdp = await context.newCDPSession(page)
+    // 录屏走第三条会话：无损 PNG 抓帧与实时 JPEG 帧流分开，互不阻塞
+    const recordCdp = await context.newCDPSession(page)
     // 双保险：connectOverCDP 下 newContext 的模拟参数偶发不生效，显式用 CDP 再锁一次真实视口
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: device.descriptor.viewport.width,
@@ -77,7 +98,7 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     await cdp.send('Emulation.setCPUThrottlingRate', { rate: device.cpuThrottle })
     console.log(`[session] created endpoint=${endpoint} run=${runId} idx=${deviceIdx}`)
     return {
-      context, page, cdp, endpoint,
+      context, page, cdp, captureCdp, recordCdp, endpoint,
       release: lease.release,
       onFatal: listener => onBrowserFailure(endpoint, listener),
     }
@@ -200,23 +221,35 @@ async function runConfiguredCommand(
  * 挂载人工接管：监听 WS 指令并转成 drag/touch/keyboard/rotate/network 操作。
  * rotate/network 直接改本设备的 CDP 会话，不影响其它窗口。
  */
-/** 每设备一条 CDP 串行队列的 key；输入、旋转截图等共用，避免 CDP 操作互相打断。 */
-const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
+/**
+ * 用户输入活跃标记，按输入类型分档：
+ * - touch/drag：tap 依赖 touchStart/touchEnd 的短间隔，抓帧占渲染进程会拉长间隔导致手势失效，
+ *   因此保留 800ms 静默期，期间停抓。
+ * - key/IME：按键是离散事件，不存在手势时序问题。若也用 800ms，持续打字时画面会一直冻结，
+ *   停手后再叠加低帧率周期，表现为「输入 2 秒才显示」。键盘用极短保护即可。
+ */
+type InputKind = 'touch' | 'key'
+const inputActivity = new Map<string, { at: number; quiet: number }>()
+const TOUCH_QUIET_MS = 800
+const KEY_QUIET_MS = 120
 
-const cdpQueues = new Map<string, Promise<void>>()
-function enqueueCdp(key: string, task: () => Promise<void>): Promise<void> {
-  const prev = cdpQueues.get(key) || Promise.resolve()
-  const next = prev.then(task).catch(() => { /* 单条失败不中断后续 */ })
-  cdpQueues.set(key, next)
-  void next.then(() => { if (cdpQueues.get(key) === next) cdpQueues.delete(key) })
-  return next
+/** 每设备一条输入串行队列的 key：只保证 drag 的 start/move/end 顺序，不再混入截图。 */
+const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
+const markInput = (runId: string, deviceIdx: number, kind: InputKind) =>
+  inputActivity.set(inputKey(runId, deviceIdx), { at: Date.now(), quiet: kind === 'touch' ? TOUCH_QUIET_MS : KEY_QUIET_MS })
+const isInputActive = (runId: string, deviceIdx: number) => {
+  const v = inputActivity.get(inputKey(runId, deviceIdx))
+  return !!v && Date.now() - v.at < v.quiet
 }
+
+/** 输入后请求尽快补一帧的回调（由帧循环注册），避免打字时画面停在上一个抓帧周期 */
+const inputFrameKickers = new Map<string, () => void>()
 
 function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, device: DeviceProfile): () => void {
   const deviceHasTouch = device.descriptor.hasTouch
   const topic = takeoverTopic(run.id, deviceIdx)
   const vp = device.descriptor.viewport
-  let currentLandscape = false
+  const dr = run.devices[deviceIdx]
   let lastGoodUrl: string | null = null
   let rotateQueue: Promise<void> = Promise.resolve()
 
@@ -231,12 +264,86 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }))
 
   /**
-   * 拖拽指令串行化：WS 消息可能并发到达，touchStart/Move/End 必须严格按序下发，
-   * 否则会出现 move 早于 start 或 end 早于最后一个 move，游戏收不到完整轨迹。
+   * 统一输入调度器：所有接管动作（拖拽/键盘/点击/滑动）走同一入口。
+   * - 高频 dragMove 可合并：同一指针只保留最新坐标，避免 30fps 输入在网络/CDP 慢时堆积。
+   * - 其余动作按到达顺序执行；CDP 同 session 保证命令有序，不逐条 await 往返。
+   * - 统一打标（静默期/补帧）与超时诊断，消除三条路径行为不一致导致的卡顿。
    */
-  function enqueueDrag(task: () => Promise<void>) {
-    // 与截图/旋转等 CDP 操作共享队列：输入优先，避免 touch 序列被打断。
-    enqueueCdp(inputKey(run.id, deviceIdx), task)
+  interface InputJob {
+    run: () => Promise<void> | void
+    /** 相同 key 的待执行任务互相覆盖（只保留最新）——用于 dragMove */
+    coalesceKey?: string
+    /** 需要保序的动作（键盘 down/up/sync）：在同一条链上串行，避免修饰键状态竞态 */
+    serial?: boolean
+  }
+  const inputJobs: InputJob[] = []
+  let inputFlushScheduled = false
+  let inputJobsDropped = 0
+  let serialChain: Promise<void> = Promise.resolve()
+  const INPUT_JOB_LIMIT = 64
+
+  function flushInputJobs() {
+    inputFlushScheduled = false
+    const jobs = inputJobs.splice(0)
+    if (inputJobsDropped >= 20) {
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'info', type: 'input_stats',
+        text: `输入调度：已合并/丢弃 ${inputJobsDropped} 条高频指令（拖拽/重复按键）`,
+      })
+      inputJobsDropped = 0
+    }
+    for (const job of jobs) {
+      if (job.serial) {
+        // 按键保序：修饰键对齐必须按到达顺序，不能并发
+        serialChain = serialChain.then(async () => {
+          await Promise.race([
+            Promise.resolve(job.run()),
+            new Promise<void>(resolve => setTimeout(resolve, 3000)),
+          ])
+        }).catch(() => { /* 单条失败不中断后续按键 */ })
+      } else {
+        // 触控/点击：直接下发，CDP 同 session 保序，不等待往返
+        void Promise.resolve(job.run()).catch(() => { /* 单条失败不影响其它输入 */ })
+      }
+    }
+  }
+
+  function submitInput(job: InputJob) {
+    let merged = false
+    if (job.coalesceKey) {
+      // 向前找同 key 的待执行任务并覆盖；遇到非合并任务（start/end）则停止
+      for (let i = inputJobs.length - 1; i >= 0; i--) {
+        const prev = inputJobs[i]!
+        if (!prev.coalesceKey) break
+        if (prev.coalesceKey === job.coalesceKey) {
+          inputJobs[i] = job
+          inputJobsDropped++
+          merged = true
+          break
+        }
+      }
+    }
+    if (!merged) inputJobs.push(job)
+    // 队列上限保护：极端情况下丢弃最早的合并任务，防止无界堆积
+    if (inputJobs.length > INPUT_JOB_LIMIT) {
+      inputJobs.splice(0, inputJobs.length - INPUT_JOB_LIMIT)
+      inputJobsDropped++
+    }
+    if (!inputFlushScheduled) {
+      inputFlushScheduled = true
+      queueMicrotask(flushInputJobs)
+    }
+  }
+
+  /**
+   * 输入统一入口：打静默期标记、按需补帧，然后交给调度器。
+   * 只有拖拽进行中用长静默期保护手势；松手/点击/键盘是离散事件，用短静默期并立即补帧。
+   */
+  function dispatchInput(action: string, job: InputJob) {
+    const inDrag = action === 'dragStart' || action === 'dragMove'
+    markInput(run.id, deviceIdx, inDrag ? 'touch' : 'key')
+    if (!inDrag) kickFrameAfterKey()
+    submitInput(job)
   }
 
   /** 起点：触屏登记触点并发 touchStart；非触屏移动鼠标并按下 */
@@ -281,10 +388,10 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   function releaseDrag() {
     if (deviceHasTouch) {
       for (const id of Array.from(activeTouches.keys())) {
-        enqueueDrag(() => dragEnd(id))
+        submitInput({ run: () => dragEnd(id) })
       }
     } else if (mouseDragging) {
-      enqueueDrag(() => dragEnd(0))
+      submitInput({ run: () => dragEnd(0) })
     }
   }
 
@@ -293,11 +400,6 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   const NO_MODIFIERS: Modifiers = { ctrl: false, shift: false, alt: false, meta: false }
   /** 服务端持有的修饰键状态，按每个事件的 modifiers 对齐，避免组合键卡住 */
   let heldModifiers: Modifiers = { ...NO_MODIFIERS }
-  let keyQueue: Promise<void> = Promise.resolve()
-
-  function enqueueKey(task: () => Promise<void>) {
-    keyQueue = keyQueue.then(task).catch(() => { /* 单条失败不中断后续按键 */ })
-  }
 
   /** 把修饰键状态对齐到目标值：该按的按下、该松的松开 */
   async function syncModifiers(target: Modifiers, keyboard: Session['page']['keyboard']) {
@@ -316,26 +418,29 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   const isModifier = (key: string) => key === 'Control' || key === 'Shift' || key === 'Alt' || key === 'Meta'
 
   function keyboardDown(key: string, mods: Modifiers) {
-    enqueueKey(async () => {
-      await syncModifiers(mods, session.page.keyboard)
-      if (isModifier(key)) return
-      // Playwright 的 down 对已按下的键会自然产生 repeat 事件，无需额外处理
-      await session.page.keyboard.down(key)
+    dispatchInput('keyDown', {
+      serial: true,
+      run: async () => {
+        await syncModifiers(mods, session.page.keyboard)
+        if (isModifier(key)) return
+        await session.page.keyboard.down(key)
+      },
     })
   }
 
   function keyboardUp(key: string, mods: Modifiers) {
-    enqueueKey(async () => {
-      if (!isModifier(key)) await session.page.keyboard.up(key)
-      await syncModifiers(mods, session.page.keyboard)
+    dispatchInput('keyUp', {
+      serial: true,
+      run: async () => {
+        if (!isModifier(key)) await session.page.keyboard.up(key)
+        await syncModifiers(mods, session.page.keyboard)
+      },
     })
   }
 
   /** 会话结束/失焦时释放所有修饰键与按住的键，避免设备里「按键卡住」 */
   function releaseKeyboard() {
-    enqueueKey(async () => {
-      await syncModifiers(NO_MODIFIERS, session.page.keyboard)
-    })
+    submitInput({ serial: true, run: () => syncModifiers(NO_MODIFIERS, session.page.keyboard) })
   }
 
   /**
@@ -358,7 +463,11 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         angle: landscape ? 90 : 0,
       },
     })
-    currentLandscape = landscape
+    if (dr) {
+      dr.landscape = landscape
+      saveRun(run)
+      bus.emit(rotationTopic(run.id, deviceIdx), { runId: run.id, deviceIdx, landscape })
+    }
     // iframe 内的游戏也要收到 resize/orientationchange；单个 frame 失效不影响整次旋转。
     await Promise.allSettled(session.page.frames().map(frame => frame.evaluate(() => {
       window.dispatchEvent(new Event('resize'))
@@ -366,8 +475,8 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
       ;(window.screen.orientation as any)?.dispatchEvent?.(new Event('change'))
     })))
     try {
-      const shot = await session.cdp.send('Page.captureScreenshot', {
-        format: 'jpeg', quality: STILL_QUALITY, fromSurface: true, captureBeyondViewport: false,
+      const shot = await session.captureCdp.send('Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: false,
       }) as { data?: string }
       if (shot.data) broadcastFrame(run.id, deviceIdx, Buffer.from(shot.data, 'base64'))
     } catch { /* 末帧刷新失败不影响 CDP 视口已生效 */ }
@@ -395,7 +504,9 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     if (frame !== session.page.mainFrame()) return
     const url = frame.url()
     if (url && !url.startsWith('chrome-error://') && url !== 'about:blank') lastGoodUrl = url
-    if (currentLandscape) void enqueueRotation(true)
+    // 导航后旧 frame 失效，清空聚焦缓存，下一次输入重新定位输入框
+    clearFocusedFrame(inputKey(run.id, deviceIdx))
+    if (dr?.landscape) void enqueueRotation(true)
     // 注入脚本在新文档里重新执行、默认未阻断；断线态导航后立即恢复守卫。
     // 用 queueNetworkReapply 串到网络队列后，避免与进行中的切换互相覆盖。
     if (currentNetworkMode === 'offline') queueNetworkReapply()
@@ -524,19 +635,19 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }
 
   /**
-   * 用户点「截图」时直接从 CDP 抓一帧高清图并落盘。
-   * 不再走前端 canvas.toBlob：那张 canvas 画的本来就是 q88 的 screencast 帧，
+   * 用户点「截图」时直接从 CDP 抓一帧 PNG 无损图并落盘。
+   * 不再走前端 canvas.toBlob：那张 canvas 画的本来就是 q80 的帧流图，
    * 再编码一次只会二次损失，且抓到的是显示帧而非浏览器当前真实画面。
    */
   async function captureStill(requestId?: string) {
     try {
-      const shot = await session.cdp.send('Page.captureScreenshot', {
-        format: 'jpeg', quality: STILL_QUALITY, fromSurface: true, captureBeyondViewport: false,
+      const shot = await session.captureCdp.send('Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: false,
       }) as { data?: string }
       if (!shot.data) throw new Error('CDP 未返回截图数据')
       const buf = Buffer.from(shot.data, 'base64')
-      const key = artifactKey(run.id, deviceIdx, `capture-${Date.now()}.jpg`)
-      await putObject(key, buf, 'image/jpeg')
+      const key = artifactKey(run.id, deviceIdx, `capture-${Date.now()}.png`)
+      await putObject(key, buf, 'image/png')
       const dr = run.devices[deviceIdx]
       if (dr) {
         dr.screenshots.push(key)
@@ -585,61 +696,65 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     }
   }
 
+  /** 键盘输入后尽快补一帧：把帧率拉回并缩短调度，让打字结果及时出现在画面上 */
+  const kickerKey = inputKey(run.id, deviceIdx)
+  function kickFrameAfterKey() {
+    inputFrameKickers.get(kickerKey)?.()
+  }
+
   const handler = (msg: WsClientMessage) => {
     if (msg.type !== 'takeover') return
-    if (msg.action === 'capture') {
-      void captureStill(msg.requestId)
-      return
-    }
-    if (msg.action === 'copy') {
-      void copySelection(msg.requestId)
-      return
-    }
-    if (msg.action === 'rotate') {
-      void enqueueRotation(!!msg.landscape, msg.requestId)
-      return
-    }
-    if (msg.action === 'network' && msg.mode) {
-      void enqueueNetworkMode(msg.mode, msg.requestId)
-      return
-    }
+    if (msg.action === 'capture') { void captureStill(msg.requestId); return }
+    if (msg.action === 'copy') { void copySelection(msg.requestId); return }
+    if (msg.action === 'rotate') { void enqueueRotation(!!msg.landscape, msg.requestId); return }
+    if (msg.action === 'network' && msg.mode) { void enqueueNetworkMode(msg.mode, msg.requestId); return }
+
+    // 所有交互输入统一经 dispatchInput：打标 + 补帧 + 合并 + 超时
     if (msg.action === 'dragStart' && msg.pointerId !== undefined && msg.x !== undefined && msg.y !== undefined) {
-      enqueueDrag(() => dragStart(msg.pointerId!, msg.x!, msg.y!))
+      dispatchInput(msg.action, { run: () => dragStart(msg.pointerId!, msg.x!, msg.y!) })
     } else if (msg.action === 'dragMove' && msg.pointerId !== undefined && msg.x !== undefined && msg.y !== undefined) {
-      enqueueDrag(() => dragMove(msg.pointerId!, msg.x!, msg.y!))
+      // 高频移动可合并：同一指针只保留最新坐标，杜绝队列堆积
+      dispatchInput(msg.action, {
+        coalesceKey: `move:${msg.pointerId}`,
+        run: () => dragMove(msg.pointerId!, msg.x!, msg.y!),
+      })
     } else if (msg.action === 'dragEnd' && msg.pointerId !== undefined) {
-      enqueueDrag(() => dragEnd(msg.pointerId!))
+      dispatchInput(msg.action, { run: () => dragEnd(msg.pointerId!) })
     } else if (msg.action === 'keyDown' && msg.key) {
       keyboardDown(msg.key, msg.modifiers ?? NO_MODIFIERS)
     } else if (msg.action === 'keyUp' && msg.key) {
       keyboardUp(msg.key, msg.modifiers ?? NO_MODIFIERS)
     } else if (msg.action === 'keySync' && msg.modifiers) {
-      enqueueKey(() => syncModifiers(msg.modifiers!, session.page.keyboard))
+      dispatchInput(msg.action, { serial: true, run: () => syncModifiers(msg.modifiers!, session.page.keyboard) })
     } else if (msg.action === 'insertText' && msg.text) {
       // 粘贴/IME 组字：先聚焦设备内输入框再整体插入，否则焦点在 body 时文本丢失。
-      enqueueKey(async () => {
-        await focusEditable(session.page)
-        await session.page.keyboard.insertText(msg.text!)
+      dispatchInput(msg.action, {
+        run: async () => {
+          await focusEditable(session.page, kickerKey)
+          await session.page.keyboard.insertText(msg.text!)
+        },
       })
     } else if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
-        tapAt(session.page, deviceHasTouch, msg.x, msg.y).catch(() => {})
+      dispatchInput(msg.action, { run: () => tapAt(session.page, deviceHasTouch, msg.x, msg.y) })
     } else if (msg.action === 'swipe'
       && msg.fromX !== undefined && msg.fromY !== undefined
       && msg.toX !== undefined && msg.toY !== undefined) {
-      // 滑动：用 CDP 触摸序列模拟手指拖动，实现下拉/滚动；非触屏设备退回鼠标拖拽
-      void swipeAt(session, deviceHasTouch, msg.fromX, msg.fromY, msg.toX, msg.toY).catch(() => {})
+      dispatchInput(msg.action, { run: () => swipeAt(session, deviceHasTouch, msg.fromX, msg.fromY, msg.toX, msg.toY) })
     } else if (msg.action === 'key' && msg.key) {
       const key = msg.key
-      // 异步串行：先聚焦输入框，再发送按键。否则页面跳转后焦点在 body，
-      // type/press 都打不到新页面的输入框（底部显示已发送、游戏里却没字）。
-      void (async () => {
-        await focusEditable(session.page)
-        // press() 只接受单个键名，传字符串（如注册账号 "hello"）会抛错被吞，
-        // 表现为游戏输入框里打字没反应。控制键用 press，普通文本用 type 逐字符输入。
-        const isControlKey = /^(Enter|Tab|Backspace|Delete|Escape|Esc|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Space|F\d{1,2}|Control|Shift|Alt|Meta)$/i.test(key)
-        if (isControlKey) await session.page.keyboard.press(key)
-        else await session.page.keyboard.type(key)
-      })().catch(() => {})
+      dispatchInput(msg.action, {
+        coalesceKey: `key:${key}`,
+        serial: true,
+        run: async () => {
+          // 先聚焦输入框，否则页面跳转后焦点在 body，type/press 打不到新页面输入框
+          await focusEditable(session.page, kickerKey)
+          // press() 只接受单个键名，传字符串（如注册账号 "hello"）会抛错被吞，
+          // 表现为游戏输入框里打字没反应。控制键用 press，普通文本用 type 逐字符输入。
+          const isControlKey = /^(Enter|Tab|Backspace|Delete|Escape|Esc|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Space|F\d{1,2}|Control|Shift|Alt|Meta)$/i.test(key)
+          if (isControlKey) await session.page.keyboard.press(key)
+          else await session.page.keyboard.type(key)
+        },
+      })
     }
   }
   bus.on(topic, handler as any)
@@ -690,12 +805,13 @@ async function swipeAt(
   if (hasTouch) {
     const tp = (x: number, y: number) => [{ x, y, radiusX: 2, radiusY: 2, force: 1 }]
     await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: tp(fromX, fromY) })
+    // 不逐条 await：CDP 同 session 保证顺序，等每次往返会让 12 步滚屏累计几百 ms 延迟
     for (let i = 1; i <= STEPS; i++) {
       const t = i / STEPS
-      await session.cdp.send('Input.dispatchTouchEvent', {
+      void session.cdp.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
         touchPoints: tp(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t),
-      })
+      }).catch(() => {})
       await sleep(STEP_DELAY)
     }
     await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
@@ -712,44 +828,70 @@ async function swipeAt(
  * 此时直接 keyboard.type/press 打不到新页面的输入框，表现为「能发送但游戏里不显示文字」。
  * 发送前遍历所有 frame 找可见输入框并聚焦；若当前焦点已在输入框则不动，避免抢焦点。
  */
-async function focusEditable(page: Page): Promise<boolean> {
+/** 单次 evaluate 超时：卡住的 frame 不能拖住整条按键队列 */
+const FRAME_EVAL_TIMEOUT_MS = 800
+function frameEval<T>(frame: ReturnType<Page['frames']>[number], fn: () => T): Promise<T | null> {
+  return Promise.race([
+    frame.evaluate(fn).catch(() => null),
+    new Promise<null>(resolve => setTimeout(() => resolve(null), FRAME_EVAL_TIMEOUT_MS)),
+  ])
+}
+
+/** 上次聚焦成功的 frame：连续 IME 组字时复用，避免每次都遍历全部 iframe */
+const focusedFrames = new Map<string, ReturnType<Page['frames']>[number]>()
+const clearFocusedFrame = (key: string) => focusedFrames.delete(key)
+
+async function focusEditable(page: Page, cacheKey = ''): Promise<boolean> {
   const frames = page.frames()
 
-  // 1) 焦点已在某个 frame 的输入框里：什么都不做，避免抢走用户当前输入位置
-  for (const frame of frames) {
-    try {
-      const active = await frame.evaluate(() => {
-        const el = document.activeElement as HTMLElement | null
-        if (!el) return false
-        const tag = el.tagName.toLowerCase()
-        return tag === 'input' || tag === 'textarea' || el.isContentEditable
-      }).catch(() => false)
-      if (active) return true
-    } catch { /* 忽略无法访问的 frame */ }
+  // 1) 先查上次聚焦的 frame，绝大多数连续输入都命中，直接省掉整轮遍历
+  const cached = cacheKey ? focusedFrames.get(cacheKey) : undefined
+  if (cached && frames.includes(cached)) {
+    const ok = await frameEval(cached, () => {
+      const el = document.activeElement as HTMLElement | null
+      if (!el) return false
+      const tag = el.tagName.toLowerCase()
+      return tag === 'input' || tag === 'textarea' || el.isContentEditable
+    })
+    if (ok) return true
   }
 
-  // 2) 焦点丢了：从后往前找可见输入框（游戏页常嵌在 iframe 里，主 frame 多是空壳）
-  for (const frame of [...frames].reverse()) {
-    try {
-      const found = await frame.evaluate(() => {
-        const candidates = Array.from(
-          document.querySelectorAll('input, textarea, [contenteditable="true"]'),
-        ) as HTMLElement[]
-        const visible = candidates.filter((el) => {
-          const input = el as HTMLInputElement
-          if (input.disabled || input.readOnly) return false
-          const r = el.getBoundingClientRect()
-          if (r.width <= 0 || r.height <= 0) return false
-          const s = getComputedStyle(el)
-          return s.visibility !== 'hidden' && s.display !== 'none'
-        })
-        if (!visible.length) return false
-        // 同页多个输入框时优先最后一个：跳转后新出现的通常是当前步骤要填的那个
-        visible[visible.length - 1]!.focus()
-        return true
-      }).catch(() => false)
-      if (found) return true
-    } catch { /* 忽略无法访问的 frame（跨域 iframe 等） */ }
+  // 2) 焦点不在缓存 frame：并行查所有 frame，等最先命中的那个（不再串行逐个等超时）
+  const activeChecks = await Promise.all(frames.map(frame => frameEval(frame, () => {
+    const el = document.activeElement as HTMLElement | null
+    if (!el) return false
+    const tag = el.tagName.toLowerCase()
+    return tag === 'input' || tag === 'textarea' || el.isContentEditable
+  }).then(v => v ? frame : null)))
+  const activeFrame = activeChecks.find(Boolean)
+  if (activeFrame) {
+    if (cacheKey) focusedFrames.set(cacheKey, activeFrame)
+    return true
+  }
+
+  // 3) 焦点丢了：从后往前找可见输入框（游戏页常嵌在 iframe 里，主 frame 多是空壳）。
+  //    并行发起，按原顺序取第一个命中，避免慢 frame 串行累加。
+  const finds = await Promise.all([...frames].reverse().map(frame => frameEval(frame, () => {
+    const candidates = Array.from(
+      document.querySelectorAll('input, textarea, [contenteditable="true"]'),
+    ) as HTMLElement[]
+    const visible = candidates.filter((el) => {
+      const input = el as HTMLInputElement
+      if (input.disabled || input.readOnly) return false
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) return false
+      const s = getComputedStyle(el)
+      return s.visibility !== 'hidden' && s.display !== 'none'
+    })
+    if (!visible.length) return false
+    // 同页多个输入框时优先最后一个：跳转后新出现的通常是当前步骤要填的那个
+    visible[visible.length - 1]!.focus()
+    return true
+  }).then(v => v ? frame : null)))
+  const target = finds.find(Boolean)
+  if (target) {
+    if (cacheKey) focusedFrames.set(cacheKey, target)
+    return true
   }
   return false
 }
@@ -873,10 +1015,14 @@ async function runStep(
     }
     case 'screenshot': {
       const name = typeof arg === 'string' ? arg : (arg?.name || 'shot')
-      const buf = await page.screenshot({ type: 'jpeg', quality: 70 })
-      const keyName = artifactKey(run.id, deviceIdx, `${name}-${Date.now()}.jpg`)
+      const shot = await session.captureCdp.send('Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: false,
+      }) as { data?: string }
+      if (!shot.data) throw new Error('CDP 未返回截图数据')
+      const buf = Buffer.from(shot.data, 'base64')
+      const keyName = artifactKey(run.id, deviceIdx, `${name}-${Date.now()}.png`)
       // 截图走服务端直接上传（Buffer 小，省一次签发往返）
-      await putObject(keyName, buf, 'image/jpeg')
+      await putObject(keyName, buf, 'image/png')
       dr.screenshots.push(keyName)
       emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'screenshot', text: keyName })
       return
@@ -992,7 +1138,7 @@ export async function executeDeviceRun(
   let recorder: FrameRecorder | null = null
   let detachTakeover: (() => void) | null = null
   let detachFatal: (() => void) | null = null
-  let watchdog: ReturnType<typeof setInterval> | null = null
+  let frameTimer: ReturnType<typeof setInterval> | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let onViewers: ((p: { runId: string; deviceIdx: number; count: number }) => void) | null = null
 
@@ -1002,26 +1148,35 @@ export async function executeDeviceRun(
     if (!game || !testCase) throw new Error('游戏或用例不存在')
 
     session = await openSession(device, deviceIdx, runId)
-    recorder = new FrameRecorder(runId, deviceIdx, (e) => emitEvent(run, dr, deviceIdx, e), !!cfg.recordingEnabled)
+    recorder = new FrameRecorder(runId, deviceIdx, (e) => emitEvent(run, dr, deviceIdx, e), !!cfg.recordingEnabled, session.recordCdp, FRAME_FPS)
     detachTakeover = attachTakeover(run, session, deviceIdx, device)
 
-    // 唯一帧源：Page.startScreencast。设备墙与录屏共用这一路帧，
-    // 不再并发 captureScreenshot——双帧源会互相干扰，导致渲染抖动。
+    // 唯一帧源：Page.captureScreenshot。screencast 只有 1x CSS 帧，拿不到真 3x 物理像素；
+    // captureScreenshot 按 surface 的 DPR 出图。代价是每张都要全 surface copy + 编码，
+    // 因此串行抓帧 + 按画面变化自适应帧率 + 交互窗口让路给输入。
     const IDLE_GRACE_MS = 15_000
-    const SPARSE_NTH = 12
     const recording = !!cfg.recordingEnabled
     let frameMode: 'active' | 'sparse' | 'paused' = 'active'
-    let streamStarted = false
     let viewers = viewerCount(runId, deviceIdx)
-    let lastFrameAt = Date.now()
-    let frameCount = 0
-    let restarting = false
+    let capturing = false
     let sessionDead = false
+    // 自适应状态：画面连续变化升频、连续静止降频；编码耗时作为硬上限，避免 CDP 队列堆积
+    let currentFps = FRAME_FPS
+    let lastFrameHash = 0
+    let sameFrames = 0
+    let captureMs = 0
+    // 诊断计数：每 20 张报一次实际编码耗时，便于确认卡顿是否来自抓帧本身
+    let statsFrames = 0
+    let statsMs = 0
+
+    const stopFrameTimer = () => {
+      if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
+    }
 
     const markDead = (reason: string) => {
       if (sessionDead || dr.status !== 'running') return
       sessionDead = true
-      if (watchdog) { clearInterval(watchdog); watchdog = null }
+      stopFrameTimer()
       emitEvent(run, dr, deviceIdx, {
         ts: Date.now(), level: 'error', type: 'run_error',
         text: `浏览器会话已关闭：${reason}`,
@@ -1032,18 +1187,77 @@ export async function executeDeviceRun(
     session.context.on('close', () => markDead('页面上下文关闭'))
     session.page.on('close', () => markDead('页面关闭'))
 
-    const startFrameStream = (everyNthFrame: number) =>
-      session!.cdp.send('Page.startScreencast', {
-        format: 'jpeg', quality: SCREENCAST_QUALITY, everyNthFrame,
-      })
-    session.cdp.on('Page.screencastFrame', (payload: any) => {
-      const frame = Buffer.from(payload.data, 'base64')
-      lastFrameAt = Date.now()
-      frameCount++
-      // 广播给设备墙 + 写入录屏，单一帧源，无清晰度交替
-      recorder?.push(frame, true)
-      session?.cdp.send('Page.screencastFrameAck', { sessionId: payload.sessionId }).catch(() => {})
+    /**
+     * 递归 setTimeout 而非 setInterval：每次按当前自适应帧率与上一张编码耗时安排下一帧。
+     * 编码耗时是硬下限——宁可降帧也不让 CDP 队列堆积，否则输入会被拖慢。
+     */
+    const scheduleFrame = () => {
+      if (frameTimer || sessionDead || frameMode === 'paused') return
+      const delay = Math.max(1000 / currentFps, captureMs * 1.2)
+      frameTimer = setTimeout(grabFrame, delay)
+    }
+
+    /**
+     * 键盘输入后的补帧：帧率拉回起始值、重置静止计数，
+     * 等按键的短静默期过去后立刻抓一帧，让输入结果及时显示。
+     */
+    inputFrameKickers.set(inputKey(runId, deviceIdx), () => {
+      if (sessionDead || frameMode === 'paused') return
+      currentFps = Math.max(currentFps, FRAME_FPS)
+      sameFrames = 0
+      stopFrameTimer()
+      frameTimer = setTimeout(grabFrame, KEY_QUIET_MS + 20)
     })
+
+    /**
+     * 抓一帧设备物理像素图推给设备墙 + 录屏。
+     * capturing 防止上一张还没编码完就叠下一张；截图在独立 CDP 会话，
+     * 入队前和出队后各查一次输入活跃，避免编码占用渲染进程时打断手势。
+     */
+    const grabFrame = () => {
+      frameTimer = null
+      if (capturing || sessionDead || !session || frameMode === 'paused') return
+      if (isInputActive(run.id, deviceIdx)) { scheduleFrame(); return }
+      capturing = true
+      const captureCdp = session.captureCdp
+      // 截图在独立 CDP 会话上串行，不进输入队列：输入指令不再被编码阻塞
+      void (async () => {
+        try {
+          if (sessionDead || frameMode === 'paused' || isInputActive(run.id, deviceIdx)) return
+          const startedAt = Date.now()
+          const shot = await captureCdp.send('Page.captureScreenshot', {
+            format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: true, captureBeyondViewport: false,
+            optimizeForSpeed: true,
+          }) as { data?: string }
+          if (shot.data && !sessionDead) {
+            const buf = Buffer.from(shot.data, 'base64')
+            // 内容变化驱动：连续 3 帧一致视为静止并降频，任一帧不同立刻升频。
+            // 以画面实际变化为准，游戏渲染 60fps 但画面静止时不会白抓。
+            const h = frameHash(buf)
+            if (h === lastFrameHash) {
+              if (++sameFrames >= 3) currentFps = Math.max(MIN_FRAME_FPS, currentFps / 1.5)
+            } else {
+              sameFrames = 0
+              currentFps = Math.min(frameMode === 'active' ? MAX_FRAME_FPS : SPARSE_FPS, currentFps * 1.5)
+            }
+            lastFrameHash = h
+            captureMs = Date.now() - startedAt
+            statsFrames++
+            statsMs += captureMs
+            if (statsFrames >= 20) {
+              emitEvent(run, dr, deviceIdx, {
+                ts: Date.now(), level: 'info', type: 'frame_stats',
+                text: `抓帧诊断：平均 ${Math.round(statsMs / statsFrames)}ms/张，编码上限约 ${Math.round(1000 * statsFrames / statsMs)}fps`,
+              })
+              statsFrames = 0
+              statsMs = 0
+            }
+            recorder?.push(buf, true)
+          }
+        } catch { /* 导航瞬间 captureScreenshot 可能失败，下一轮重试 */ }
+        finally { capturing = false; scheduleFrame() }
+      })()
+    }
 
     // 串行化帧模式切换：两个订阅事件接连到达时，后一次按最新 viewers 重算。
     let switchChain: Promise<void> = Promise.resolve()
@@ -1051,21 +1265,18 @@ export async function executeDeviceRun(
       switchChain = switchChain.then(async () => {
         if (sessionDead || !session) return
         const desired: typeof frameMode = viewers > 0 ? 'active' : (recording ? 'sparse' : 'paused')
-        if (desired === frameMode && streamStarted === (desired !== 'paused')) return
+        if (desired === frameMode && !!frameTimer === (desired !== 'paused')) return
         frameMode = desired
-        if (streamStarted) {
-          await session!.cdp.send('Page.stopScreencast').catch(() => {})
-          streamStarted = false
-        }
+        stopFrameTimer()
         if (desired !== 'paused') {
-          await startFrameStream(desired === 'active' ? 2 : SPARSE_NTH)
-          streamStarted = true
+          currentFps = desired === 'active' ? FRAME_FPS : SPARSE_FPS
+          sameFrames = 0
+          captureMs = 0
+          scheduleFrame()
         }
-        lastFrameAt = Date.now()
-        restarting = false
         emitEvent(run, dr, deviceIdx, {
           ts: Date.now(), level: 'info', type: 'frame_mode',
-          text: `帧策略：${desired === 'active' ? '实时（有观看者）' : desired === 'sparse' ? '稀疏（无观看者，保留录屏）' : '暂停（无观看者且未录制）'}`,
+          text: `帧策略：${desired === 'active' ? `自适应 ${MIN_FRAME_FPS}~${MAX_FRAME_FPS}fps ${FRAME_FORMAT.toUpperCase()} ${effDpr(device)}x` : desired === 'sparse' ? `稀疏 ${SPARSE_FPS}fps（无观看者，保留录屏）` : '暂停（无观看者且未录制）'}`,
         })
       }).catch((e: any) => {
         console.error(`[frame] 切换帧策略失败 run=${runId} idx=${deviceIdx}: ${e?.message || e}`)
@@ -1073,7 +1284,7 @@ export async function executeDeviceRun(
       return switchChain
     }
 
-    // 无人观看留 15s 宽限，避免切标签页时反复 stop/start。
+    // 无人观看留 15s 宽限，避免切标签页时反复切换抓帧档位。
     const scheduleIdle = () => {
       if (idleTimer) clearTimeout(idleTimer)
       if (viewers > 0 || frameMode === 'paused') return
@@ -1091,27 +1302,8 @@ export async function executeDeviceRun(
     onViewers = handleViewers
     bus.on(viewerTopic(runId, deviceIdx), handleViewers)
 
-    await startFrameStream(2)
-    streamStarted = true
-    lastFrameAt = Date.now()
+    scheduleFrame()
     if (viewers === 0) scheduleIdle()
-
-    // 看门狗：帧停滞就重发 startScreencast；暂停状态跳过。
-    watchdog = setInterval(() => {
-      if (sessionDead || restarting || frameMode === 'paused' || !streamStarted) return
-      const idle = Date.now() - lastFrameAt
-      if (idle < (frameMode === 'sparse' ? 12_000 : 6_000)) return
-      restarting = true
-      console.warn(`[frame] run=${runId} idx=${deviceIdx} 帧停滞 ${idle}ms（累计 ${frameCount} 帧，${frameMode}），尝试重启帧流`)
-      void startFrameStream(frameMode === 'active' ? 2 : SPARSE_NTH).catch((e: any) => {
-        const msg = e?.message || String(e)
-        if (/has been closed|Target closed|disconnected/i.test(msg)) markDead(msg)
-        else console.error(`[frame] 重启帧流失败 run=${runId} idx=${deviceIdx}: ${msg}`)
-      }).finally(() => {
-        restarting = false
-        if (!sessionDead) lastFrameAt = Date.now()
-      })
-    }, 3000)
 
     attachCollectors(run, dr, deviceIdx, session.page)
     await session.page.goto(game.url, { waitUntil: 'domcontentloaded', timeout: 60_000 })
@@ -1149,10 +1341,13 @@ export async function executeDeviceRun(
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
     recorder?.abort()
   } finally {
-    if (watchdog) clearInterval(watchdog)
+    if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
     if (onViewers) { bus.off(viewerTopic(runId, deviceIdx), onViewers); onViewers = null }
     clearViewers(runId, deviceIdx)
+    inputActivity.delete(inputKey(runId, deviceIdx))
+    inputFrameKickers.delete(inputKey(runId, deviceIdx))
+    clearFocusedFrame(inputKey(runId, deviceIdx))
     try {
       const logs = takeConsoleAll(runId, deviceIdx)
       if (logs.length) {

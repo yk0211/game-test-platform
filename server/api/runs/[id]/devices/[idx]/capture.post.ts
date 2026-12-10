@@ -26,8 +26,8 @@ export default defineEventHandler(async (event) => {
   if (!buf || buf.length === 0) throw createError({ statusCode: 400, statusMessage: '捕获数据为空' })
 
   const ts = Date.now()
-  const ext = kind === 'video' ? 'webm' : 'jpg'
-  const contentType = kind === 'video' ? 'video/webm' : 'image/jpeg'
+  const ext = kind === 'video' ? 'webm' : 'png'
+  const contentType = kind === 'video' ? 'video/webm' : 'image/png'
   const key = artifactKey(id, idx, `capture-${ts}.${ext}`)
   await putObject(key, buf, contentType)
 

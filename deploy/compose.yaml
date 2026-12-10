@@ -31,6 +31,14 @@ services:
       NUXT_SESSION_SECRET: ${SESSION_SECRET:-change-me-to-a-random-secret}
       # 录屏开关：默认关闭，只保留设备墙实时画面；需要 mp4 归档时设为 true
       NUXT_RECORDING_ENABLED: ${NUXT_RECORDING_ENABLED:-false}
+      # 设备 DPR：3x 高清
+      NUXT_HIRES_DPR_CAP: ${NUXT_HIRES_DPR_CAP:-3}
+      # 帧源：3x 自适应抓帧。实时帧默认 jpeg（编码快 3 倍），静态截图仍为 webp
+      NUXT_FRAME_FORMAT: ${NUXT_FRAME_FORMAT:-jpeg}
+      NUXT_FRAME_QUALITY: ${NUXT_FRAME_QUALITY:-78}
+      NUXT_FRAME_FPS: ${NUXT_FRAME_FPS:-4}
+      NUXT_MAX_FRAME_FPS: ${NUXT_MAX_FRAME_FPS:-8}
+      NUXT_SPARSE_FPS: ${NUXT_SPARSE_FPS:-2}
       NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000
       # 三个常驻 Chrome 实例组成浏览器池：一个实例崩了只影响该实例上的 Context。
       NUXT_BROWSERLESS_ENDPOINTS: ${NUXT_BROWSERLESS_ENDPOINTS:-ws://browserless-1:3000,ws://browserless-2:3000,ws://browserless-3:3000}

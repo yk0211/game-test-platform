@@ -2,7 +2,7 @@ import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPubl
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRun } from '../../utils/store'
-import { eventTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
+import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
 import { getConsoleHistory } from '../../utils/console-buffer'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
@@ -16,6 +16,12 @@ function canAccess(peer: any, runId: string): boolean {
   if (!user) return false
   const run = getRun(runId, user.role === 'admin' ? undefined : user.id)
   return !!run
+}
+
+/** 新订阅或重复订阅时补发当前旋转状态，避免前端本地状态与服务端不一致。 */
+function sendRotation(peer: any, runId: string, deviceIdx: number): void {
+  const landscape = !!getRun(runId)?.devices[deviceIdx]?.landscape
+  peer.send(JSON.stringify({ type: 'rotation', runId, deviceIdx, landscape } as WsServerMessage))
 }
 
 /**
@@ -130,6 +136,7 @@ export default defineWebSocketHandler({
         // 同一路重复订阅：只重发末帧，避免计数先减后加造成帧策略来回抖动
         const sameLast = getLastFrame(msg.runId, msg.deviceIdx)
         if (sameLast) peer.send(sameLast)
+        sendRotation(peer, msg.runId, msg.deviceIdx)
         peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
         return
       }
@@ -149,6 +156,10 @@ export default defineWebSocketHandler({
       on(peer, statusTopic(msg.runId), (payload: { runId: string; status: DeviceStatus }) => {
         peer.send(JSON.stringify({ type: 'status', runId: msg.runId, deviceIdx: msg.deviceIdx, status: payload.status } as WsServerMessage))
       })
+      // 3b. 旋转状态：服务端 CDP 旋转成功后广播
+      on(peer, rotationTopic(msg.runId, msg.deviceIdx), (payload: { runId: string; deviceIdx: number; landscape: boolean }) => {
+        peer.send(JSON.stringify({ type: 'rotation', ...payload } as WsServerMessage))
+      })
       // 4. 接管执行回执：网络切换成功后更新 UI，失败时保留原状态
       on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; key?: string; text?: string }) => {
         peer.send(JSON.stringify({
@@ -166,6 +177,7 @@ export default defineWebSocketHandler({
       const s = subsOf(peer)
       s.runId = msg.runId
       s.deviceIdx = msg.deviceIdx
+      sendRotation(peer, msg.runId, msg.deviceIdx)
       peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
       return
     }

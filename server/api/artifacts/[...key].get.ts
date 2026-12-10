@@ -31,6 +31,7 @@ export default defineEventHandler(async (event) => {
     const contentType: Record<string, string> = {
       jpg: 'image/jpeg',
       jpeg: 'image/jpeg',
+      webp: 'image/webp',
       png: 'image/png',
       webm: 'video/webm',
       mp4: 'video/mp4',

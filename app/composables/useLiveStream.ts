@@ -7,13 +7,17 @@ import type { RunEvent, DeviceStatus } from '#shared/types'
 export function useLiveStream(
   runId: Ref<string>,
   deviceIdx: Ref<number>,
-  /** 返回 canvas 内部固定像素尺寸（设备物理像素，受 DPR 上限约束，默认 2x）。传入后所有帧都缩放铺满，
-   *  避免 1x 兜底帧与高清帧交替时反复重建 canvas 缓冲区导致文字闪烁。 */
+  /** 返回 canvas 内部固定像素尺寸（设备物理像素，受 DPR 上限约束，默认 3x）。传入后所有帧都缩放铺满，
+   *  避免不同尺寸帧交替时反复重建 canvas 缓冲区导致文字闪烁。 */
   getBackingSize?: () => { width: number; height: number } | null,
 ) {
   const canvas = ref<HTMLCanvasElement | null>(null)
   const events = ref<RunEvent[]>([])
   const status = ref<DeviceStatus>('pending')
+  /** 服务端持久化的横竖屏状态；新订阅会补发，避免页面刷新后本地状态漂移 */
+  const landscape = ref(false)
+  /** 是否已收到服务端旋转状态；未收到前使用运行记录里的值 */
+  const landscapeSynced = ref(false)
   const connected = ref(false)
   let ws: WebSocket | null = null
   let url: string | null = null
@@ -48,14 +52,18 @@ export function useLiveStream(
     else pending.resolve({ text })
   }
 
-  /** 把位图画到 canvas（实时帧与静态兜底图共用） */
+  /**
+   * 把位图画到 canvas（实时帧与静态兜底图共用）。
+   * 优先用 bitmaprenderer 直接传输位图：3x 大图走 drawImage 会做一次全图拷贝 + GPU 纹理上传，
+   * 操作者浏览器主线程被占用时，滑动/按键事件就会延迟。transferFromImageBitmap 是零拷贝路径。
+   */
+  let bitmapCtx: ImageBitmapRenderingContext | null = null
+  let ctx2d: CanvasRenderingContext2D | null = null
   function paint(bmp: ImageBitmap) {
     const el = canvas.value
     if (!el) { bmp.close(); return }
-    const ctx = el.getContext('2d')
-    if (!ctx) { bmp.close(); return }
-    // backing store 尺寸固定：1x 兜底帧与高清帧都缩放铺满同一尺寸，
-    // 不再随帧尺寸重建画布，消除两者交替时的文字闪烁。
+    // backing store 尺寸固定：所有帧都缩放铺满同一尺寸，
+    // 不随帧尺寸重建画布，避免文字闪烁。
     const bs = getBackingSize?.()
     const tw = bs?.width || bmp.width
     const th = bs?.height || bmp.height
@@ -63,11 +71,20 @@ export function useLiveStream(
       el.width = tw
       el.height = th
     }
-    // 3x 帧要缩到格子宽度显示，高质量插值保住细字锐度（默认 low 会糊）
-    ctx.imageSmoothingEnabled = true
-    ctx.imageSmoothingQuality = 'high'
-    ctx.drawImage(bmp, 0, 0, tw, th)
-    bmp.close()
+    if (!bitmapCtx && !ctx2d) {
+      bitmapCtx = el.getContext('bitmaprenderer') || null
+      if (!bitmapCtx) ctx2d = el.getContext('2d')
+    }
+    if (bitmapCtx) {
+      bitmapCtx.transferFromImageBitmap(bmp)
+    } else if (ctx2d) {
+      ctx2d.imageSmoothingEnabled = true
+      ctx2d.imageSmoothingQuality = 'high'
+      ctx2d.drawImage(bmp, 0, 0, tw, th)
+      bmp.close()
+    } else {
+      bmp.close()
+    }
   }
 
   /**
@@ -76,14 +93,19 @@ export function useLiveStream(
    * 每帧分配递增序号，绘制前校验是否为最新帧，过期帧直接丢弃。
    */
   let paintSeq = 0
+  let decoding = false
 
   function drawFrame(blob: Blob) {
+    // 背压：上一张还没解码完就丢掉当前帧。否则多路并发时解码任务堆积，
+    // 主线程被占满，表现为滑动/输入延迟。画面少刷新一帧比整体卡顿更可接受。
+    if (decoding) return
+    decoding = true
     const seq = ++paintSeq
     createImageBitmap(blob).then((bmp) => {
       // 解码完成后若已有更新的帧到达，丢弃本帧，避免旧帧覆盖新帧导致闪烁
       if (seq !== paintSeq) { bmp.close(); return }
       paint(bmp)
-    }).catch(() => {})
+    }).catch(() => {}).finally(() => { decoding = false })
   }
 
   /**
@@ -107,6 +129,7 @@ export function useLiveStream(
   function connect() {
     if (!runId.value) return
     disconnect()
+    landscapeSynced.value = false
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     url = `${proto}//${location.host}/_ws/stream`
     ws = new WebSocket(url)
@@ -121,6 +144,10 @@ export function useLiveStream(
           const msg = JSON.parse(ev.data)
           if (msg.type === 'event') events.value.push(msg.event as RunEvent)
           if (msg.type === 'status') status.value = msg.status as DeviceStatus
+          if (msg.type === 'rotation') {
+            landscape.value = !!msg.landscape
+            landscapeSynced.value = true
+          }
           if (msg.type === 'takeover_result') settleTakeover(msg.requestId, msg.ok ? undefined : (msg.error || '操作失败'), msg.key, msg.text)
           if (msg.type === 'command_result') settleCommand(msg.requestId, msg.ok ? undefined : (msg.error || '命令执行失败'), msg.text)
         } catch { /* 忽略非 JSON 控制消息 */ }
@@ -251,7 +278,7 @@ export function useLiveStream(
   onUnmounted(disconnect)
   watch([runId, deviceIdx], connect)
 
-  return { canvas, events, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
+  return { canvas, events, status, landscape, landscapeSynced, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
 }
 
 /** 设备窗口命令按钮配置（全局共享一次请求，表达式不下发到前端） */

@@ -15,16 +15,18 @@ const props = defineProps<{
   active?: boolean
   /** 单设备状态：运行整体未结束时，个别设备也可能已收尾 */
   deviceStatus?: DeviceStatus
+  /** 服务端持久化的横竖屏状态 */
+  landscape?: boolean
 }>()
 
 const runId = computed(() => props.runId)
 const deviceIdx = computed(() => props.deviceIdx)
-/** 横屏旋转：只改本窗口 CDP 视口；坐标换算与尺寸展示同步交换宽高 */
-const rotated = ref(false)
+/** 横屏状态由服务端持久化；WS 同步后以服务端为准，首次渲染用运行记录里的值 */
+const rotated = computed(() => streamLandscapeSynced.value ? streamLandscape.value : !!props.landscape)
 /**
  * canvas 内部固定尺寸 = 设备物理像素（CSS 视口 × DPR）。
- * 高清模式推 3x、交互兜底推 1x，两者尺寸不同；固定 backing store 后统一缩放铺满，
- * 不再随帧尺寸重建画布，消除多实例下的文字闪烁。横屏时宽高互换。
+ * 帧源统一为 captureScreenshot 的 3x 图；固定 backing store 后统一缩放铺满，
+ * 不随帧尺寸重建画布，避免多实例下的文字闪烁。横屏时宽高互换。
  */
 const getBackingSize = (): { width: number; height: number } | null => {
   const vp = props.actualViewport || (props.viewport ? { ...props.viewport, dpr: props.dpr || 1 } : null)
@@ -34,7 +36,7 @@ const getBackingSize = (): { width: number; height: number } | null => {
   const h = Math.round(vp.height * dpr)
   return rotated.value ? { width: h, height: w } : { width: w, height: h }
 }
-const { canvas, status, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
+const { canvas, status, connected, landscape: streamLandscape, landscapeSynced: streamLandscapeSynced, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
 
 /** 单设备已收尾（ok/failed）后不再允许从设备墙进入该设备日志 */
 const deviceEnded = computed(() =>
@@ -65,12 +67,11 @@ const canvasStyle: Record<string, string> = { width: '100%', height: 'auto', tou
 const networkMode = ref<'normal' | 'weak' | 'offline'>('normal')
 const networkBusy = ref(false)
 
-/** 每次都重新下发旋转指令：避免 UI 与 CDP 会话状态不一致时漏掉某个窗口 */
+/** 每次都重新下发旋转指令；成功后由服务端广播并持久化状态，本地不再自行修改 */
 async function setRotated(value: boolean): Promise<boolean> {
   if (!props.active) { notify('运行已结束，无法旋转'); return false }
   try {
     await sendRotate(value)
-    rotated.value = value
     notify(value ? '已旋转为横屏' : '已恢复竖屏')
     return true
   } catch (err: any) {
@@ -124,13 +125,13 @@ async function uploadCapture(blob: Blob, kind: 'screenshot' | 'video') {
     method: 'POST',
     query: { kind },
     body: blob,
-    headers: { 'content-type': blob.type || (kind === 'video' ? 'video/webm' : 'image/jpeg') },
+    headers: { 'content-type': blob.type || (kind === 'video' ? 'video/webm' : 'image/png') },
   })
 }
 
 /**
- * 截图：改为服务端 CDP 抓帧落盘（quality 90）。
- * 原先 canvas.toBlob 拿到的是 q88 screencast 帧的二次编码，细节已经损失；
+ * 截图：服务端 CDP 抓 PNG 无损落盘。
+ * 原先 canvas.toBlob 拿到的是 q80 帧流图的二次编码，细节已经损失；
  * CDP 抓的是浏览器当前真实画面，且不受 canvas 显示缩放影响。
  */
 async function captureScreenshot() {
@@ -226,7 +227,7 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
   const rect = el.getBoundingClientRect()
   const rx = (clientX - rect.left) / rect.width
   const ry = (clientY - rect.top) / rect.height
-  // Playwright 用 CSS 像素；screencast 帧像素可能含 DPR，故以视口尺寸为换算基准
+  // Playwright 用 CSS 像素；帧像素含 DPR，故以视口尺寸为换算基准
   // 横屏时视口宽高已交换，点击坐标也要跟着交换，否则触摸落点会偏移
   const w = props.viewport ? (rotated.value ? props.viewport.height : props.viewport.width) : el.width
   const h = props.viewport ? (rotated.value ? props.viewport.width : props.viewport.height) : el.height
@@ -241,8 +242,8 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
  * 每个触点独立跟踪（pointerId 作为标识），因此多指和多路窗口互不干扰。
  * 原地按下抬起（无 move）会被浏览器合成 click，等价于一次 tap。
  */
-// 30fps 已足够贴合手指且和 screencast(everyNthFrame=2 → 30fps) 同频。
-// 16ms(60fps) 会产生两倍于画面帧率的 CDP 调用，多实例下队列积压反而让滑动更卡。
+// 32ms(≈30fps) 的输入采样已足够贴合手指；服务端抓帧约 6fps，
+// 更密的 CDP 调用只会让队列积压，多实例下反而让滑动更卡。
 const DRAG_THROTTLE_MS = 32
 const activePointers = new Map<number, { x: number; y: number; lastMoveAt: number }>()
 

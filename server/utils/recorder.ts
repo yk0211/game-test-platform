@@ -2,35 +2,40 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { CDPSession } from 'playwright-core'
 import { putObject } from './s3'
 import { broadcastFrame } from './frame-cache'
 import type { RunEvent } from '#shared/types'
 
 /**
- * 录屏器：复用 screencast 的 JPEG 帧，一路推给 WS 设备墙，
- * 一路喂给 ffmpeg 编码成 mp4，结束后上传 RustFS。
- * 不假设固定帧率（Obscura 场景也可复用），用 -framerate 12 作为输入基准。
+ * 录屏器：无损归档。
+ * - 帧源：独立 CDP 会话定时抓 PNG（无损），不与实时 JPEG 帧流共用编码开销。
+ * - 编码：ffmpeg 读 PNG 序列，libx264 -crf 0 + yuv444p 无损编码成 mp4。
+ * - 设备墙画面仍由 push() 广播实时 JPEG 帧，与录屏彻底解耦。
  */
 export class FrameRecorder {
   private ffmpeg: ChildProcess | null = null
   private outPath: string
-  private frameCount = 0
   private finished = false
   private closePromise: Promise<void>
   private recording: boolean
+  private recordTimer: ReturnType<typeof setInterval> | null = null
+  private capturing = false
 
   constructor(
     private runId: string,
     private deviceIdx: number,
-    private onEvent?: (e: RunEvent) => void,
-    recording = true,
+    private onEvent: ((e: RunEvent) => void) | undefined,
+    recording: boolean,
+    private cdp: CDPSession,
+    fps = 4,
   ) {
     const dir = join(tmpdir(), 'gametest-rec')
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
     this.outPath = join(dir, `${runId}-${deviceIdx}-${Date.now()}.mp4`)
     this.recording = recording
 
-    // 关闭录屏：不启动 ffmpeg，push() 只做设备墙广播，设备墙画面与录屏彻底解耦
+    // 关闭录屏：不启动 ffmpeg，也不抓 PNG；push() 只做设备墙广播
     if (!recording) {
       this.closePromise = Promise.resolve()
       return
@@ -38,10 +43,9 @@ export class FrameRecorder {
 
     this.ffmpeg = spawn('ffmpeg', [
       '-y', '-loglevel', 'error',
-      '-f', 'image2pipe', '-vcodec', 'mjpeg', '-framerate', '12', '-i', 'pipe:0',
-      // libx264 + yuv420p 要求宽高为偶数；pad 到最近偶数，兼容 393×852 这类奇数视口
-      '-vf', 'pad=ceil(iw/2)*2:ceil(ih/2)*2',
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-crf', '28',
+      '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', 'pipe:0',
+      // 无损编码：crf 0 + yuv444p（yuv420p 有色度抽样，不是真无损）
+      '-c:v', 'libx264', '-pix_fmt', 'yuv444p', '-preset', 'ultrafast', '-crf', '0',
       this.outPath,
     ], { stdio: ['pipe', 'ignore', 'pipe'] })
 
@@ -63,28 +67,41 @@ export class FrameRecorder {
       })
       this.ffmpeg!.once('error', () => resolve())
     })
+
+    // 独立定时抓无损帧：单张在途时跳过，避免 CDP 队列堆积
+    this.recordTimer = setInterval(() => void this.captureFrame(), Math.max(100, 1000 / fps))
+    void this.captureFrame()
   }
 
-  /** 接收一帧 screencast JPEG：广播给设备墙，同时按需喂给编码器。 */
+  /** 定时从录屏会话抓一张 PNG 无损帧喂给编码器 */
+  private async captureFrame(): Promise<void> {
+    if (this.finished || this.capturing || !this.recording) return
+    const stdin = this.ffmpeg?.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) return
+    this.capturing = true
+    try {
+      const shot = await this.cdp.send('Page.captureScreenshot', {
+        format: 'png', fromSurface: true, captureBeyondViewport: false,
+      }) as { data?: string }
+      if (shot.data && !this.finished && stdin.writable) stdin.write(Buffer.from(shot.data, 'base64'))
+    } catch { /* 导航瞬间可能失败，下一轮重试 */ }
+    finally { this.capturing = false }
+  }
+
+  /** 接收实时 JPEG 帧：只广播给设备墙（录屏已改为独立 PNG 抓帧） */
   push(frame: Buffer, broadcast = true): void {
     if (this.finished) return
     if (broadcast) {
       // broadcastFrame 内部既广播也缓存末帧，供新订阅者回放
       broadcastFrame(this.runId, this.deviceIdx, frame)
     }
-    if (!this.recording) return
-    if (!this.ffmpeg?.stdin || this.ffmpeg.stdin.destroyed || !this.ffmpeg.stdin.writable) return
-    if (this.frameCount % 2 === 0) {
-      // 录屏按 12fps 取样，设备墙按全帧推，降低编码压力
-      this.ffmpeg.stdin.write(frame)
-    }
-    this.frameCount++
   }
 
   /** 关闭编码器，等待输出，上传 RustFS，返回 S3 key */
   async finish(key: string): Promise<string | null> {
     if (this.finished) return null
     this.finished = true
+    if (this.recordTimer) { clearInterval(this.recordTimer); this.recordTimer = null }
     const ff = this.ffmpeg
     if (!ff) return null
 
@@ -112,6 +129,7 @@ export class FrameRecorder {
   }
 
   abort(): void {
+    if (this.recordTimer) { clearInterval(this.recordTimer); this.recordTimer = null }
     if (this.ffmpeg && !this.ffmpeg.killed) this.ffmpeg.kill('SIGKILL')
     if (existsSync(this.outPath)) rmSync(this.outPath, { force: true })
     this.finished = true
@@ -122,4 +140,3 @@ export class FrameRecorder {
 export function broadcastOnly(runId: string, deviceIdx: number): (frame: Buffer) => void {
   return (frame) => broadcastFrame(runId, deviceIdx, frame)
 }
-

@@ -22,6 +22,8 @@ export const frameTopic = (runId: string, deviceIdx: number) => `frame:${runId}:
 export const eventTopic = (runId: string) => `event:${runId}`
 /** 状态通道命名：status:<runId> */
 export const statusTopic = (runId: string) => `status:${runId}`
+/** 旋转状态通道：rotation:<runId>:<deviceIdx> */
+export const rotationTopic = (runId: string, deviceIdx: number) => `rotation:${runId}:${deviceIdx}`
 /** 接管指令通道：takeover:<runId>:<deviceIdx> */
 export const takeoverTopic = (runId: string, deviceIdx: number) => `takeover:${runId}:${deviceIdx}`
 /** 接管执行回执通道：takeover-result:<runId>:<deviceIdx> */
