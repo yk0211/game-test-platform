@@ -191,9 +191,32 @@ steps:
 | `clickNode` | `path`（字符串或 `{path}`） | 点 Cocos 节点，跨 iframe 自动加偏移 |
 | `clickPoint` | `{x, y, unit: ratio\|px}` | 按比例或像素点坐标 |
 | `wait` | `1500ms` / `2s` | 等待 |
+| `action` | `{id, args}` | 执行外置业务动作（见下） |
 | `manual` | 提示字符串或 `{prompt}` | 人工接管：运行在此暂停，直到你点结束。**无超时** |
-| `assert` | `nodeVisible` / `noPageError` / `fps.p5` | 断言 |
+| `assert` | `expression` / `nodeVisible` / `noPageError` / `fps.p5` | 断言；`expression` 为 JS 表达式，遍历 iframe 任一为真即通过 |
 | `collectPerf` | `{duration}` | 采集 FPS 并算 p5 |
+
+### 批量业务动作
+
+业务动作是**全局通用**的，不绑定游戏。`config/business-actions/` 放镜像内置动作（当前内置 `login` 通用登录）；需要适配具体游戏的节点路径时，在 `data/business-actions/` 放同名文件覆盖，或新增自己的动作。改文件热加载，无需重启。
+
+`script` 是 JS 函数体，形参 `args`，可 `await`，须返回 `{ ok, data?, error? }`；可用 `window.__GAME_TEST__` 访问 Cocos 节点。
+
+用例里直接引用内置登录动作，参数用 `${name}` 读取批量变量：
+
+```yaml
+steps:
+  - action:
+      id: login
+      args:
+        account: "${account}"
+        # 登录分两步：Login/Register → Email/Mobile + Continue → Verification code + Log In
+        # 验证码默认 888888；按钮/输入框按 name、aria-label、placeholder、文本匹配
+        # 文案不同时在 data/business-actions/login.yaml 覆盖内置动作
+  - assert: { expression: '__GAME_TEST__.findNode("Main/Avatar").active' }
+```
+
+首页「批量变量」填 JSON 数组即可实现同一套动作 × 不同账号：`[{"account":"u001","password":"p1"},{"account":"u002","password":"p2"}]`。可填 1 组（共用）/ 设备数 组 / 窗口数 组。敏感值只写进服务端运行记录，动作 `script` 不会下发前端，前端只能拿到动作元数据。
 
 说明：
 

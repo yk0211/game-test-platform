@@ -52,7 +52,6 @@ async function deleteGame(g: Game) {
         <h1>游戏管理</h1>
         <p>添加游戏与引擎配置；删除会同时移除该游戏的用例和运行记录。</p>
       </div>
-      <NuxtLink to="/" class="btn btn--secondary btn--sm">返回发起运行</NuxtLink>
     </div>
 
     <p v-if="toast" class="notice" role="alert">{{ toast }}</p>

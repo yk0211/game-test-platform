@@ -2,7 +2,7 @@ import PQueue from 'p-queue'
 import { browserPoolCapacity } from './browser-pool'
 import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
 import { executeDeviceRun } from './runner'
-import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun } from '#shared/types'
+import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun, type RunVariables } from '#shared/types'
 
 /**
  * 内存队列：并发上限 = 3 个 Chrome × 6 Context = 18。
@@ -18,6 +18,27 @@ function resolveInstances(raw: number | undefined): number {
     throw new Error(`每设备窗口数需在 1–${MAX_INSTANCES_PER_RUN} 之间`)
   }
   return n
+}
+
+/**
+ * 把批量变量对齐到展开后的实例：
+ *   1 组 → 所有实例共用；设备数 组 → 每台设备的窗口共用；实例数 组 → 一一对应。
+ */
+function alignVariables(
+  rows: RunVariables[] | undefined,
+  deviceCount: number,
+  instances: number,
+): RunVariables[] | undefined {
+  if (!rows?.length) return undefined
+  const total = deviceCount * instances
+  if (rows.length === total) return rows
+  if (rows.length === 1) return Array.from({ length: total }, () => ({ ...rows[0]! }))
+  if (rows.length === deviceCount) {
+    return Array.from({ length: total }, (_, i) => ({ ...rows[Math.floor(i / instances)]! }))
+  }
+  throw new Error(
+    `批量变量数量 ${rows.length} 不匹配：需为 1 / ${deviceCount}（设备数）/ ${total}（实例数）组`,
+  )
 }
 
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
@@ -38,6 +59,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   if (expanded.length > MAX_INSTANCES_PER_RUN) {
     throw new Error(`单次最多创建 ${MAX_INSTANCES_PER_RUN} 个实例，当前 ${selected.length} 台 × ${instances} 窗口 = ${expanded.length}`)
   }
+  const variables = alignVariables(input.variables, selected.length, instances)
   const activeForUser = countActiveInstancesForUser(ownerId)
   if (activeForUser + expanded.length > MAX_ACTIVE_INSTANCES_PER_USER) {
     throw new Error(
@@ -60,12 +82,14 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
     instances,
     status: 'queued',
     createdAt: Date.now(),
-    devices: expanded.map(({ device, instanceIndex }) => ({
+    devices: expanded.map(({ device, instanceIndex }, idx) => ({
       name: instances > 1 ? `${device.name} #${instanceIndex + 1}` : device.name,
       status: 'pending' as const,
       deviceId: device.id,
       sourceDeviceId: device.id,
       instanceIndex,
+      variables: variables?.[idx],
+      actionResults: [],
       screenshots: [],
       events: [],
     })) as DeviceRun[],

@@ -12,7 +12,6 @@ watch(game, (g) => {
   if (g) Object.assign(form, { name: g.name, url: g.url, engine: g.engine, readyCondition: g.readyCondition || '' })
 }, { immediate: true })
 
-const newCaseName = ref('')
 const editingCase = ref<TestCase | null>(null)
 const caseYaml = ref('')
 const toast = ref('')
@@ -21,12 +20,6 @@ async function saveGame() {
   await $fetch(`/api/games/${id.value}`, { method: 'PUT', body: { ...form } })
   editing.value = false
   await refreshGame()
-}
-
-async function deleteGame() {
-  if (!confirm(`删除游戏「${game.value?.name}」？其用例与运行记录会一并删除，不可恢复。`)) return
-  await $fetch(`/api/games/${id.value}`, { method: 'DELETE' })
-  await navigateTo('/games/manage')
 }
 
 function editCase(c: TestCase) {
@@ -48,12 +41,6 @@ async function saveCase() {
   }
 }
 
-async function createCase() {
-  if (!newCaseName.value) return
-  await $fetch('/api/cases', { method: 'POST', body: { gameId: id.value, name: newCaseName.value } })
-  newCaseName.value = ''
-  await refreshCases()
-}
 </script>
 
 <template>
@@ -105,11 +92,6 @@ async function createCase() {
     <div class="card">
       <div class="card__head"><h2>用例（YAML DSL）</h2><span class="muted mono">{{ cases?.length || 0 }}</span></div>
       <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
-      <div class="row">
-        <input v-model="newCaseName" placeholder="新用例名称" class="grow" @keyup.enter="createCase" />
-        <button class="btn btn--primary" @click="createCase">新建用例</button>
-      </div>
-
       <div class="case-list">
         <div v-for="c in cases" :key="c.id" class="case-item">
           <div class="row spread">
@@ -128,10 +110,6 @@ async function createCase() {
       </div>
     </div>
 
-    <div class="row" style="margin-top:24px">
-      <NuxtLink to="/" class="btn btn--secondary btn--sm">← 返回发起运行</NuxtLink>
-      <button class="btn btn--danger btn--sm" style="margin-left:auto" @click="deleteGame">删除该游戏</button>
-    </div>
   </div>
 </template>
 

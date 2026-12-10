@@ -19,7 +19,6 @@ const failCount = (r: RunRecord) => r.devices.filter(d => d.status === 'failed')
         <h1>运行历史</h1>
         <p>每 2 秒刷新，查看排队状态与最近批次的失败窗口。</p>
       </div>
-      <NuxtLink to="/" class="btn btn--secondary">发起运行</NuxtLink>
     </div>
 
     <dl class="stat-row">

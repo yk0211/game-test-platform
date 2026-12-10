@@ -8,10 +8,11 @@ import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
 import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
+import { findBusinessAction } from './business-actions'
 import { waitFinish } from './finish-signal'
 import { getGamesForUser, getCasesForUser, getRun, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
-import type { DeviceProfile, DeviceRun, RunEvent, RunRecord, WsClientMessage } from '#shared/types'
+import type { BusinessAction, DeviceProfile, DeviceRun, RunEvent, RunRecord, RunVariables, WsClientMessage } from '#shared/types'
 
 const cfg = useRuntimeConfig()
 
@@ -896,10 +897,82 @@ async function focusEditable(page: Page, cacheKey = ''): Promise<boolean> {
   return false
 }
 
-/** runStep 上下文：游戏就绪配置 + 用例顶层超时 */
+/** runStep 上下文：游戏就绪配置 + 用例顶层超时 + 本实例批量变量 */
 interface StepContext {
   game: { engine: string; readyCondition?: string }
+  variables: RunVariables
   defaultTimeout: number
+}
+
+/**
+ * 把 ${name} 占位符替换为当前实例的批量变量。
+ * 整串占位符保留原类型（数字/布尔），嵌入字符串时转文本；缺失变量保留原样便于排查。
+ */
+function resolveVariables(value: any, vars: RunVariables): any {
+  if (typeof value === 'string') {
+    const whole = value.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/)
+    if (whole) {
+      const k = whole[1]!
+      return Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : value
+    }
+    return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, k) => {
+      const v = Object.prototype.hasOwnProperty.call(vars, k) ? vars[k] : undefined
+      return v === undefined || v === null ? '' : String(v)
+    })
+  }
+  if (Array.isArray(value)) return value.map(v => resolveVariables(v, vars))
+  if (value && typeof value === 'object') {
+    const out: Record<string, any> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = resolveVariables(v, vars)
+    return out
+  }
+  return value
+}
+
+/** 给 Promise 加超时：到点报错但不清底层任务，避免 CDP 调用悬挂时整条用例卡死 */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} 超时（${ms}ms）`)), ms)
+    promise.then(
+      v => { clearTimeout(timer); resolve(v) },
+      e => { clearTimeout(timer); reject(e) },
+    )
+  })
+}
+
+/**
+ * 在页面上下文执行一个业务动作。
+ * frame 未指定时：主 frame 优先，脚本返回 undefined 表示「不处理本 frame」，继续遍历。
+ */
+async function runBusinessAction(page: Page, action: BusinessAction, args: Record<string, any>) {
+  const frames = page.frames()
+  const candidates = action.frame
+    ? frames.filter(f => f.url().includes(action.frame!))
+    : [page.mainFrame(), ...frames.filter(f => f !== page.mainFrame())]
+  if (!candidates.length) throw new Error(`action ${action.id}: 未找到匹配 frame（${action.frame}）`)
+
+  for (const frame of candidates) {
+    try {
+      const raw = await withTimeout(
+        frame.evaluate(async ({ body, a }) => {
+          // script 是函数体，args 为形参；允许 await，返回值需可 JSON 序列化
+          const fn = new Function('args', `return (async () => { ${body} })()`)
+          const out = await (fn as (x: any) => Promise<any>)(a)
+          if (out === undefined) return null
+          return JSON.parse(JSON.stringify(out))
+        }, { body: action.script, a: args }),
+        action.timeoutMs || 30_000,
+        `action ${action.id}`,
+      )
+      if (raw === null) continue // 约定：undefined = 本 frame 不处理（还没开始操作，可安全换 frame）
+      return raw as { ok?: boolean; data?: unknown; error?: string }
+    } catch (err: any) {
+      // 脚本抛错说明已在该 frame 开始操作（如点了 Login/Register），换 frame 重跑会重复副作用、污染页面状态。
+      // 直接把首个错误抛给调用方，便于按真实现场排查。
+      throw new Error(`action ${action.id} 执行失败：${err?.message || String(err)}`)
+    }
+  }
+  throw new Error(`action ${action.id} 执行失败：所有 frame 均未处理`)
 }
 
 /**
@@ -1043,6 +1116,62 @@ async function runStep(
       emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'clickPoint', text: `${x},${y}` })
       return
     }
+    case 'action': {
+      // 游戏业务动作：平台只按 id 取外置 YAML 并在页面上下文执行，参数经 ${name} 替换。
+      const id = typeof arg === 'string' ? arg : arg?.id
+      if (!id) throw new Error('action 缺少 id')
+      const action = findBusinessAction(id)
+      if (!action) throw new Error(`业务动作不存在：${id}（检查 config/business-actions/ 或 data/business-actions/）`)
+
+      const rawArgs = typeof arg === 'string' ? {} : (arg.args || {})
+      const args = resolveVariables(rawArgs, ctx.variables) as Record<string, any>
+      for (const p of action.params || []) {
+        if (args[p.name] === undefined || args[p.name] === null || args[p.name] === '') {
+          if (p.default !== undefined) args[p.name] = p.default
+          else if (p.required) throw new Error(`action ${id} 缺少必填参数 ${p.name}`)
+        }
+      }
+
+      const started = Date.now()
+      let result: { ok?: boolean; data?: unknown; error?: string } | undefined
+      let attempt = 0
+      let lastErr = ''
+      for (; attempt <= (action.retries || 0); attempt++) {
+        try {
+          result = await runBusinessAction(page, action, args)
+          if (result?.ok === false) throw new Error(result.error || '业务动作返回失败')
+          lastErr = ''
+          break
+        } catch (err: any) {
+          lastErr = err?.message || String(err)
+          if (attempt < (action.retries || 0)) {
+            emitEvent(run, dr, deviceIdx, {
+              ts: Date.now(), level: 'warn', type: 'action',
+              text: `action ${id} 第 ${attempt + 1} 次失败，重试：${lastErr}`,
+            })
+            await sleep(300)
+          }
+        }
+      }
+      const ok = !lastErr
+      const ms = Date.now() - started
+      const entry = {
+        id,
+        ok,
+        data: ok ? (result?.data ?? null) : undefined,
+        error: lastErr || undefined,
+        ms,
+        attempt,
+      }
+      dr.actionResults = dr.actionResults || []
+      dr.actionResults.push(entry)
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: ok ? 'info' : 'error', type: 'action',
+        text: `action ${id} ${ok ? 'OK' : '失败'}（${ms}ms，第 ${attempt} 次）${entry.data !== undefined ? ` data=${JSON.stringify(entry.data).slice(0, 300)}` : ''}${entry.error ? ` error=${entry.error}` : ''}`,
+      })
+      if (!ok) throw new Error(`action ${id} 失败：${lastErr}`)
+      return
+    }
     case 'wait': {
       await sleep(parseDuration(typeof arg === 'string' ? arg : arg?.ms, 1000))
       return
@@ -1060,6 +1189,17 @@ async function runStep(
       return
     }
     case 'assert': {
+      // 通用 JS 断言：遍历所有 frame 执行表达式，任一为真即通过（与 waitReady expression 同规则）
+      if (arg.expression) {
+        let ok = false
+        for (const frame of page.frames()) {
+          ok = await frame.evaluate((expr) => {
+            try { return !!Function(`return (${expr})`)() } catch { return false }
+          }, arg.expression).catch(() => false)
+          if (ok) break
+        }
+        if (!ok) throw new Error(`assert 表达式不成立：${arg.expression}`)
+      }
       if (arg.nodeVisible) {
         const found = await findNodeAnyFrame(page, arg.nodeVisible)
         if (!found || !found.node.active) throw new Error(`assert 节点不可见：${arg.nodeVisible}`)
@@ -1325,6 +1465,7 @@ export async function executeDeviceRun(
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
     const ctx: StepContext = {
       game: { engine: game.engine, readyCondition: game.readyCondition },
+      variables: dr.variables || {},
       defaultTimeout: parseDuration(doc.timeout, 60_000),
     }
     for (const step of doc.steps || []) {

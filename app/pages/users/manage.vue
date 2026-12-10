@@ -49,7 +49,6 @@ async function remove(u: UserPublic) {
         <h1>成员管理</h1>
         <p>仅管理员可用。成员可管理自己的游戏/用例/设备、创建运行实例，并查看自己的运行记录。</p>
       </div>
-      <NuxtLink to="/" class="btn btn--secondary btn--sm">返回发起运行</NuxtLink>
     </div>
 
     <p v-if="toast" class="notice" role="alert">{{ toast }}</p>

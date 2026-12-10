@@ -81,6 +81,50 @@ export interface TestCase {
   createdAt: number
 }
 
+/** 批量变量：一次运行里每个实例一组，供 DSL 的 ${name} 占位符替换 */
+export type RunVariables = Record<string, string | number | boolean | null>
+
+/** 业务动作的参数声明：仅用于校验与前端提示 */
+export interface BusinessActionParam {
+  name: string
+  label?: string
+  required?: boolean
+  default?: string | number | boolean
+}
+
+/**
+ * 通用业务动作：外置 YAML，全局共享（data/business-actions/*.yaml）。
+ * 平台不认识具体业务，只负责在页面上下文执行 script 并记录统一回执。
+ */
+export interface BusinessAction {
+  id: string
+  label: string
+  description?: string
+  params?: BusinessActionParam[]
+  /** 在哪个 frame 执行：URL 子串；留空=主 frame 优先，未命中则遍历全部 */
+  frame?: string
+  /** JS 函数体，形参 args；可 await，须 return { ok, data?, error? } */
+  script: string
+  timeoutMs?: number
+  retries?: number
+}
+
+/** 前端可见的业务动作元数据：绝不包含 script，避免暴露执行入口 */
+export type BusinessActionView = Pick<
+  BusinessAction,
+  'id' | 'label' | 'description' | 'params' | 'frame'
+>
+
+/** 单个业务动作的执行结果 */
+export interface ActionResult {
+  id: string
+  ok: boolean
+  data?: unknown
+  error?: string
+  ms: number
+  attempt: number
+}
+
 /** 运行事件（console / pageerror / 网络失败 / 步骤） */
 export interface RunEvent {
   ts: number
@@ -111,6 +155,10 @@ export interface DeviceRun {
   consoleLogKey?: string
   screenshots: string[]
   events: RunEvent[]
+  /** 本次实例分到的批量变量（敏感值仅存服务端运行记录） */
+  variables?: RunVariables
+  /** DSL action 步骤的执行结果 */
+  actionResults?: ActionResult[]
   error?: string
   startedAt?: number
   finishedAt?: number
@@ -146,6 +194,11 @@ export interface CreateRunInput {
   deviceIds: string[]
   /** 每个设备画像开几个独立窗口，默认 1，范围 1–6；单次总实例数不超过 6 */
   instances?: number
+  /**
+   * 批量变量：每个实例一组，按顺序与展开后的实例一一对应。
+   * 也允许只传设备数（自动复制到该设备的每个窗口）或 1 组（所有实例共用）。
+   */
+  variables?: RunVariables[]
 }
 
 /** WebSocket 客户端 → 服务端消息 */
