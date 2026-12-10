@@ -23,10 +23,10 @@ usage() {
   - data/ 业务数据：默认不随包迁移，请自行拷贝（含账号/游戏/用例/运行记录）
   - rustfs_data 卷：历史录屏对象存储，不在镜像内；如需保留请单独迁移该卷
 
-构建策略（修复“打包进旧代码”问题）：
-  - 构建前 untag 所有旧 web 镜像名，并用 --no-cache 强制重建；
-  - 构建后校验镜像内 .output 产物时间戳，早于本次构建则直接报错退出，
-    避免 podman 层缓存把几天前的旧代码打进迁移包。
+构建策略（修复“打包进旧代码”问题，同时不影响当前运行服务）：
+  - 用临时 tag 无缓存重建 web 镜像，不删除、不 untag 正在运行的镜像；
+  - 构建后校验临时镜像内 .output 产物时间戳，早于本次构建则直接报错退出；
+  - 校验通过后再把临时镜像打到 WEB_IMAGE tag，供迁移包使用。
 
 可选环境变量：
   INCLUDE_DATA=1   打包 data/ 业务数据（默认关闭）
@@ -118,31 +118,20 @@ RUSTFS_IMAGE="docker.io/rustfs/rustfs:$RUSTFS_VERSION"
 
 compose() { $COMPOSE -f "$DEPLOY/compose.yaml" "$@"; }
 
-# ---- 修复打包 bug：强制无缓存重建 web 镜像 ----
+# ---- 修复打包 bug：无缓存重建 web 镜像，但不碰当前运行服务 ----
 # 现象：源码已更新，但导出的 web.tar 里 .output 是几天前的旧构建（新功能不生效）。
 # 根因：podman/buildah 的 layer cache 命中了旧层，compose build 没有真正重新构建。
-# 对策：先 untag 所有可能的旧 web 镜像名，再 --no-cache 构建；构建后校验产物时间戳。
+#
+# 注意：不能用 `podman image rm -f <tag>` 来清缓存。Podman 的 -f 会先删除所有
+# 正在使用该镜像的容器，再删除镜像——会把当前运行的 web 容器一起删掉，服务即失效。
+# 正确做法：用临时 tag 无缓存构建，校验通过后只改 tag 指向，不动运行中的容器。
 PROJECT=$(sed -n 's/^name:[[:space:]]*//p' "$DEPLOY/compose.yaml" | head -n 1 | tr -d '\r')
 [ -n "$PROJECT" ] || PROJECT=$(basename "$ROOT")
 
-echo "清理旧 web 镜像 tag（避免 build 缓存复用旧代码）"
-for old in \
-  "$PROJECT-web:latest" \
-  "localhost/$PROJECT-web:latest" \
-  "docker.io/library/$PROJECT-web:latest" \
-  "$PROJECT-web" \
-  "$WEB_IMAGE" \
-  "localhost/$WEB_IMAGE"
-do
-  if has_image "$old"; then
-    echo "  rmi: $old"
-    $ENGINE image rm -f "$old" >/dev/null 2>&1 || true
-  fi
-done
-
-echo "无缓存重建 web 镜像（compose build --no-cache web）"
+WEB_BUILD_TAG="$PROJECT-web:export-$(date +%Y%m%d-%H%M%S)-$$"
+echo "无缓存重建 web 镜像（临时 tag：$WEB_BUILD_TAG），不影响当前运行容器"
 BUILD_STARTED=$(date +%s 2>/dev/null || echo 0)
-compose build --no-cache web
+$ENGINE build --no-cache -t "$WEB_BUILD_TAG" -f "$ROOT/Dockerfile" "$ROOT"
 
 # 校验：镜像内 .output/server/index.mjs 的 mtime 必须 >= 构建开始时间，
 # 否则说明 build 仍在复用旧产物，直接报错，避免又打出一个“旧代码包”。
@@ -176,33 +165,15 @@ verify_web_fresh() {
   fi
 }
 
-# compose 实现差异：docker compose 按 image: 字段打 tag，
-# podman-compose（classic builder）实际打成 <project>-web:latest。
-# 两种名字都要识别，并给同一个镜像补上 WEB_IMAGE tag，目标机按哪个名字找都能命中。
-WEB_TAGS=""
-for cand in \
-  "$PROJECT-web:latest" \
-  "localhost/$PROJECT-web:latest" \
-  "docker.io/library/$PROJECT-web:latest" \
-  "$PROJECT-web" \
-  "$WEB_IMAGE"
-do
-  if has_image "$cand"; then
-    case " $WEB_TAGS " in
-      *" $cand "*) ;;
-      *) WEB_TAGS="$WEB_TAGS $cand" ;;
-    esac
-  fi
-done
-if [ -z "$WEB_TAGS" ]; then
-  WEB_TAGS=$($ENGINE images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -- '-web' | head -n 5 | tr '\n' ' ')
-fi
-[ -n "$WEB_TAGS" ] || { echo "错误：构建后未找到 web 镜像（检查 compose build 日志）" >&2; exit 1; }
+# 只校验并导出本次构建的临时镜像；校验通过后才给 WEB_IMAGE 补 tag。
+# 这里绝不删除旧 tag：运行中的容器仍按自己的镜像 ID 运行，改 tag 不影响它。
+has_image "$WEB_BUILD_TAG" || { echo "错误：构建后未找到 web 镜像 $WEB_BUILD_TAG" >&2; exit 1; }
+verify_web_fresh "$WEB_BUILD_TAG" || exit 1
 
-first_web=$(printf '%s' "$WEB_TAGS" | awk '{print $1}')
-verify_web_fresh "$first_web" || exit 1
-if ! has_image "$WEB_IMAGE"; then
-  echo "补打 tag：$first_web -> $WEB_IMAGE"
+first_web="$WEB_BUILD_TAG"
+WEB_TAGS="$WEB_BUILD_TAG"
+if [ "$WEB_IMAGE" != "$first_web" ]; then
+  echo "标记导出用 tag：$first_web -> $WEB_IMAGE"
   $ENGINE tag "$first_web" "$WEB_IMAGE"
   WEB_TAGS="$WEB_TAGS $WEB_IMAGE"
 fi

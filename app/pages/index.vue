@@ -28,47 +28,12 @@ const deviceQuery = ref('')
 const deviceDropdownOpen = ref(false)
 
 /**
- * iPhone 排序权重：数字代数越大越新，排越前；同代按 Pro Max > Pro > 标准/Plus > Air > e > mini。
- * iPhone Air 归入 17 代；iPhone SE 排在 13 mini 之前（与真实发布时间一致）。
- * 非 iPhone 返回 Infinity，保持其原有相对顺序、排在 iPhone 之后。
+ * 设备顺序完全按 /api/devices 返回顺序：公司顺序 + 公司内产品顺序。
+ * 搜索只做过滤，不再按名称重排，避免破坏预设库里定义好的展示顺序。
  */
-function iphoneRank(name: string): number {
-  if (!/^iphone/i.test(name)) return Number.POSITIVE_INFINITY
-  const m = name.match(/^iphone\s+(\d+)/i)
-  let gen: number
-  let variant: string
-  if (m) {
-    gen = Number(m[1])
-    variant = name.slice(m[0].length).trim().toLowerCase()
-  } else if (/^iphone air/i.test(name)) {
-    gen = 17
-    variant = 'air'
-  } else if (/^iphone se/i.test(name)) {
-    gen = 13
-    variant = 'pro'
-  } else {
-    gen = 0
-    variant = ''
-  }
-  const vr = variant.includes('pro max') ? 0
-    : variant.startsWith('pro') ? 1
-      : variant === 'plus' || variant === '' ? 2
-        : variant === 'air' ? 3
-          : variant === 'e' ? 4
-            : variant.includes('mini') ? 5 : 3
-  return (100 - gen) * 10 + vr
-}
-
 const filteredDevices = computed(() => {
   const q = deviceQuery.value.trim().toLowerCase()
-  return (devices.value || [])
-    .filter(d => !q || d.name.toLowerCase().includes(q))
-    .slice()
-    .sort((a, b) => {
-      const ra = iphoneRank(a.name)
-      const rb = iphoneRank(b.name)
-      return ra === rb ? 0 : ra - rb
-    })
+  return (devices.value || []).filter(d => !q || d.name.toLowerCase().includes(q))
 })
 const deviceGroups = computed(() => {
   const groups: Array<{ key: DeviceCategory | 'other'; label: string; items: DeviceProfile[] }> = [
