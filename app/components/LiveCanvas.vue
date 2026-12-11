@@ -39,7 +39,12 @@ const getBackingSize = (): { width: number; height: number } | null => {
   const h = Math.round(vp.height * dpr)
   return rotated.value ? { width: h, height: w } : { width: w, height: h }
 }
-const { canvas, status, connected, hasFrame: streamHasFrame, landscape: streamLandscape, landscapeSynced: streamLandscapeSynced, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
+const { canvas, status, connected, hasFrame: streamHasFrame, netLatency: streamNetLatency, netLatencySource: streamNetLatencySource, landscape: streamLandscape, landscapeSynced: streamLandscapeSynced, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
+
+const netLatencyTitle = computed(() => {
+  const src = streamNetLatencySource.value === 'resource' ? '真实请求中位数' : '浏览器 RTT 估算'
+  return `网络延迟（${src}，每 5 秒采样）`
+})
 
 /** 单设备已收尾（ok/failed）后不再允许从设备墙进入该设备日志 */
 const deviceEnded = computed(() =>
@@ -429,6 +434,7 @@ async function finishTest() {
       <span v-if="actualViewport" :class="{ mismatch }">
         实测 {{ actualViewport.width }}×{{ actualViewport.height }}@{{ actualViewport.dpr }}x
       </span>
+      <span v-if="streamNetLatency !== null" :title="netLatencyTitle">延迟 {{ streamNetLatency }}ms</span>
     </div>
     <div class="tile__stage">
       <div class="tile__screen">

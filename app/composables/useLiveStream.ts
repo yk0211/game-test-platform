@@ -21,6 +21,9 @@ export function useLiveStream(
   const connected = ref(false)
   /** 是否已画出过画面；用于区分「还没收到帧」与「跑完但无画面」 */
   const hasFrame = ref(false)
+  /** 最近一次网络延迟采样（ms）与来源；null 表示暂无样本 */
+  const netLatency = ref<number | null>(null)
+  const netLatencySource = ref<'resource' | 'rtt' | 'none'>('none')
   let ws: WebSocket | null = null
   let url: string | null = null
   interface TakeoverResult { key?: string; text?: string }
@@ -147,6 +150,10 @@ export function useLiveStream(
           const msg = JSON.parse(ev.data)
           if (msg.type === 'event') events.value.push(msg.event as RunEvent)
           if (msg.type === 'status') status.value = msg.status as DeviceStatus
+          if (msg.type === 'net_latency') {
+            netLatency.value = msg.ms
+            netLatencySource.value = msg.source
+          }
           if (msg.type === 'rotation') {
             landscape.value = !!msg.landscape
             landscapeSynced.value = true
@@ -171,6 +178,8 @@ export function useLiveStream(
     url = null
     connected.value = false
     hasFrame.value = false
+    netLatency.value = null
+    netLatencySource.value = 'none'
     for (const requestId of [...pendingTakeovers.keys()]) settleTakeover(requestId, '连接已断开')
     for (const requestId of [...pendingCommands.keys()]) settleCommand(requestId, '连接已断开')
   }
@@ -282,7 +291,7 @@ export function useLiveStream(
   onUnmounted(disconnect)
   watch([runId, deviceIdx], connect)
 
-  return { canvas, events, status, landscape, landscapeSynced, connected, hasFrame, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
+  return { canvas, events, status, landscape, landscapeSynced, connected, hasFrame, netLatency, netLatencySource, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
 }
 
 /** 设备窗口命令按钮配置（全局共享一次请求，表达式不下发到前端） */

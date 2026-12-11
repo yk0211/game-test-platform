@@ -38,6 +38,52 @@ export const finishTopic = (runId: string, deviceIdx: number) => `finish:${runId
 export const viewerTopic = (runId: string, deviceIdx: number) => `viewers:${runId}:${deviceIdx}`
 /** console 日志查看者数量变化通道：console-viewers:<runId>:<deviceIdx>（runner 据此决定采集日志） */
 export const consoleViewerTopic = (runId: string, deviceIdx: number) => `console-viewers:${runId}:${deviceIdx}`
+/** 网络延迟采样通道：net-latency:<runId>:<deviceIdx>（定时采样，不写 RunRecord） */
+export const netLatencyTopic = (runId: string, deviceIdx: number) => `net-latency:${runId}:${deviceIdx}`
+
+export interface NetLatencySample {
+  /** 中位数 RTT（ms）；无可用样本为 null */
+  ms: number | null
+  /** resource=真实请求耗时；rtt=浏览器连接估算；none=暂无样本 */
+  source: 'resource' | 'rtt' | 'none'
+  at: number
+}
+
+/**
+ * 每路最近一次网络延迟。与 viewer 计数同样挂 globalThis，确保 runner / WS 不同 chunk 共享。
+ * 只做短时回放，不落盘、不写 RunRecord，避免定时采样污染报告与磁盘。
+ */
+export interface NetLatencyPayload extends NetLatencySample {
+  runId: string
+  deviceIdx: number
+}
+
+const ng = globalThis as typeof globalThis & { __gameTestNetLatency?: Map<string, NetLatencyPayload> }
+if (!ng.__gameTestNetLatency) ng.__gameTestNetLatency = new Map()
+const netLatencies = ng.__gameTestNetLatency
+const netLatencyKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
+
+export function setNetLatency(runId: string, deviceIdx: number, ms: number | null, source: NetLatencySample['source']): NetLatencyPayload {
+  const payload: NetLatencyPayload = { runId, deviceIdx, ms, source, at: Date.now() }
+  netLatencies.set(netLatencyKey(runId, deviceIdx), payload)
+  bus.emit(netLatencyTopic(runId, deviceIdx), payload)
+  return payload
+}
+
+export function getNetLatency(runId: string, deviceIdx: number): NetLatencyPayload | undefined {
+  const payload = netLatencies.get(netLatencyKey(runId, deviceIdx))
+  if (payload && Date.now() - payload.at > 30_000) return undefined
+  return payload
+}
+
+export function clearNetLatency(runId: string, deviceIdx?: number): void {
+  if (deviceIdx !== undefined) netLatencies.delete(netLatencyKey(runId, deviceIdx))
+  else {
+    for (const key of netLatencies.keys()) {
+      if (key.startsWith(`${runId}:`)) netLatencies.delete(key)
+    }
+  }
+}
 
 /**
  * 每路设备的 WS 订阅者计数。与 bus 同样挂 globalThis，

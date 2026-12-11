@@ -250,5 +250,7 @@ export type WsServerMessage =
   /** 命令按钮执行回执：text 为 JS 表达式求值结果的 JSON 字符串（console.log 的输出走 event 通道） */
   | { type: 'command_result'; runId: string; deviceIdx: number; requestId: string; ok: boolean; error?: string; text?: string; /** 失败诊断详情（如当前 frame URL 列表），不在工具栏直接铺开 */ details?: string[] }
   | { type: 'subscribed'; runId: string; deviceIdx: number }
+  /** 定时采样的网络延迟（Resource Timing 中位数或连接 RTT 估算） */
+  | { type: 'net_latency'; runId: string; deviceIdx: number; ms: number | null; source: 'resource' | 'rtt' | 'none'; at: number }
   /** 订阅日志时先补发环形缓冲里的历史 console，再收实时 event */
   | { type: 'console_history'; runId: string; deviceIdx: number; events: RunEvent[]; complete: boolean; /** 运行结束后环形缓冲已清空，完整日志从这个产物 key 拉取 */ logKey?: string }

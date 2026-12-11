@@ -5,7 +5,7 @@ import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame, clearFrameCache, frameHash } from './frame-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
-import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
+import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers, clearNetLatency, setNetLatency } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { findBusinessAction } from './business-actions'
@@ -904,6 +904,30 @@ async function gotoWithRetry(
   throw lastErr
 }
 
+/**
+ * 被动采样网络延迟：取最近 12s 内 Resource Timing 的中位数（真实请求 requestStart→responseEnd），
+ * 没有可用样本时退回 navigator.connection.rtt。不主动发探测请求，不干扰游戏网络。
+ */
+async function sampleNetLatency(page: Page): Promise<{ ms: number | null; source: 'resource' | 'rtt' | 'none' }> {
+  try {
+    const got = await page.evaluate(() => {
+      const now = performance.now()
+      const values = performance.getEntriesByType('resource')
+        .filter((e: any) => e.responseEnd > e.requestStart && now - e.responseEnd < 12_000)
+        .map((e: any) => e.responseEnd - e.requestStart)
+        .filter((v: number) => v > 0 && v < 10_000)
+        .sort((a: number, b: number) => a - b)
+      const median = values.length ? Math.round(values[Math.floor(values.length / 2)]!) : null
+      const conn: any = (navigator as any).connection
+      const rtt = conn && typeof conn.rtt === 'number' && conn.rtt > 0 ? Math.round(conn.rtt) : null
+      return { median, rtt }
+    })
+    if (got.median !== null) return { ms: got.median, source: 'resource' }
+    if (got.rtt !== null) return { ms: got.rtt, source: 'rtt' }
+  } catch { /* 导航瞬间 evaluate 可能失败，下一轮重试 */ }
+  return { ms: null, source: 'none' }
+}
+
 /** 根据设备是否支持触控选择点击方式，避免非触屏 context 调 touchscreen 报错 */
 async function tapAt(page: Page, hasTouch: boolean, x: number, y: number) {
   if (hasTouch) await page.touchscreen.tap(x, y)
@@ -1406,6 +1430,7 @@ export async function executeDeviceRun(
   let detachFatal: (() => void) | null = null
   let frameTimer: ReturnType<typeof setInterval> | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
+  let netTimer: ReturnType<typeof setInterval> | null = null
   /** 实时帧降采样 clip；无观看者/横屏时不用，静态截图始终全 DPR */
   let frameClip: { x: number; y: number; width: number; height: number; scale: number } | undefined
   let onViewers: ((p: { runId: string; deviceIdx: number; count: number }) => void) | null = null
@@ -1634,6 +1659,17 @@ export async function executeDeviceRun(
       })
     }
 
+    // 每 5s 被动采样一次网络延迟：只走 WS 内存通道，不写 RunRecord/磁盘
+    let samplingNet = false
+    netTimer = setInterval(async () => {
+      if (samplingNet || sessionDead || dr.status !== 'running') return
+      samplingNet = true
+      try {
+        const s = await sampleNetLatency(session.page)
+        setNetLatency(runId, deviceIdx, s.ms, s.source)
+      } finally { samplingNet = false }
+    }, 5000)
+
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
     const ctx: StepContext = {
       game: { engine: game.engine, readyCondition: game.readyCondition },
@@ -1655,6 +1691,8 @@ export async function executeDeviceRun(
     recorder?.abort()
   } finally {
     clearFinishSignals(runId, deviceIdx)
+    clearNetLatency(runId, deviceIdx)
+    if (netTimer) { clearInterval(netTimer); netTimer = null }
     if (dr.status === 'failed') {
       // 失败窗口的末帧常是 about:blank 白屏，清掉以免订阅时永久回放白帧
       clearFrameCache(runId, deviceIdx)

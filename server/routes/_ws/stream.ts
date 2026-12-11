@@ -2,7 +2,7 @@ import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPubl
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRun } from '../../utils/store'
-import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer } from '../../utils/bus'
+import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer, netLatencyTopic, getNetLatency } from '../../utils/bus'
 import { getConsoleHistory } from '../../utils/console-buffer'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
@@ -147,6 +147,12 @@ export default defineWebSocketHandler({
       //     不再因纯实时流不重放而黑屏。注册监听后再发，随后若有新帧会自然覆盖。
       const last = getLastFrame(msg.runId, msg.deviceIdx)
       if (last) peer.send(last)
+      // 1c. 网络延迟：定时采样，新订阅者立即拿到最近一次值
+      on(peer, netLatencyTopic(msg.runId, msg.deviceIdx), (p: any) => {
+        peer.send(JSON.stringify({ type: 'net_latency', ...p } as WsServerMessage))
+      })
+      const lastNet = getNetLatency(msg.runId, msg.deviceIdx)
+      if (lastNet) peer.send(JSON.stringify({ type: 'net_latency', ...lastNet } as WsServerMessage))
       // 2. 事件：JSON
       on(peer, eventTopic(msg.runId), (payload: { runId: string; deviceIdx: number; event: RunEvent }) => {
         if (payload.deviceIdx !== msg.deviceIdx) return
