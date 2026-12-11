@@ -9,7 +9,28 @@ import { bus, frameTopic } from './bus'
 const lastFrames = new Map<string, Buffer>()
 /** 上一帧的轻量指纹，用于画面静止时跳过重复广播（增量推流） */
 const lastHashes = new Map<string, number>()
-const MAX_ENTRIES = 300 // 上限保护：约 300 路末帧，超出淘汰最早的
+/** 末帧写入时间：回放缓存只保留一段时间，避免长期运行后无界占用内存 */
+const frameTimes = new Map<string, number>()
+const MAX_ENTRIES = 64 // 3x JPEG 单帧约 300KB，64 张约 20MB 上限
+const FRAME_TTL_MS = 10 * 60_000
+
+/** 淘汰超时条目与最旧条目，保证末帧缓存有界 */
+function pruneFrames(now = Date.now()) {
+  for (const [topic, at] of frameTimes) {
+    if (now - at > FRAME_TTL_MS) {
+      lastFrames.delete(topic)
+      lastHashes.delete(topic)
+      frameTimes.delete(topic)
+    }
+  }
+  while (lastFrames.size > MAX_ENTRIES) {
+    const oldest = lastFrames.keys().next().value
+    if (oldest === undefined) break
+    lastFrames.delete(oldest)
+    lastHashes.delete(oldest)
+    frameTimes.delete(oldest)
+  }
+}
 
 /**
  * 帧指纹：对图像字节均匀采样做 FNV-1a。
@@ -39,14 +60,9 @@ export function frameHash(buf: Buffer): number {
  */
 export function broadcastFrame(runId: string, deviceIdx: number, frame: Buffer, dedupe = false): boolean {
   const topic = frameTopic(runId, deviceIdx)
+  pruneFrames()
   lastFrames.set(topic, frame)
-  if (lastFrames.size > MAX_ENTRIES) {
-    const oldest = lastFrames.keys().next().value
-    if (oldest !== undefined) {
-      lastFrames.delete(oldest)
-      lastHashes.delete(oldest)
-    }
-  }
+  frameTimes.set(topic, Date.now())
   if (dedupe) {
     const hash = frameHash(frame)
     if (lastHashes.get(topic) === hash) return false
@@ -56,14 +72,23 @@ export function broadcastFrame(runId: string, deviceIdx: number, frame: Buffer, 
   return true
 }
 
-/** 取某路末帧；无缓存返回 undefined */
+/** 取某路末帧；过期或无缓存返回 undefined */
 export function getLastFrame(runId: string, deviceIdx: number): Buffer | undefined {
-  return lastFrames.get(frameTopic(runId, deviceIdx))
+  const topic = frameTopic(runId, deviceIdx)
+  const at = frameTimes.get(topic)
+  if (at !== undefined && Date.now() - at > FRAME_TTL_MS) {
+    lastFrames.delete(topic)
+    lastHashes.delete(topic)
+    frameTimes.delete(topic)
+    return undefined
+  }
+  return lastFrames.get(topic)
 }
 
-/** 清除某路的末帧与指纹缓存（运行结束/重试时调用，避免旧画面的指纹影响新一轮） */
+/** 清除某路的末帧与指纹缓存（失败收尾/重试时调用，避免旧画面的指纹影响新一轮） */
 export function clearFrameCache(runId: string, deviceIdx: number): void {
   const topic = frameTopic(runId, deviceIdx)
   lastFrames.delete(topic)
   lastHashes.delete(topic)
+  frameTimes.delete(topic)
 }

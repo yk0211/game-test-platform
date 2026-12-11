@@ -147,6 +147,8 @@ export interface DeviceRun {
   category?: DeviceCategory
   viewport?: { width: number; height: number }
   deviceScaleFactor?: number
+  /** 实时推帧 DPR：设备模拟仍是 deviceScaleFactor，仅实时帧按此降采样 */
+  liveDpr?: number
   /** 浏览器内实测视口（innerWidth/innerHeight/devicePixelRatio），用于校验设备模拟是否真的生效 */
   actualViewport?: { width: number; height: number; dpr: number }
   /** 当前是否为横屏；由服务端 CDP 旋转后持久化，设备墙据此渲染 */

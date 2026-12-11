@@ -9,7 +9,7 @@ import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverRes
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { findBusinessAction } from './business-actions'
-import { waitFinish } from './finish-signal'
+import { clearFinishSignals, waitFinish } from './finish-signal'
 import { getGamesForUser, getCasesForUser, getRun, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
 import type { BusinessAction, DeviceProfile, DeviceRun, RunEvent, RunRecord, RunVariables, WsClientMessage } from '#shared/types'
@@ -24,6 +24,16 @@ function effDpr(device: DeviceProfile): number {
   const cap = Number(cfg.hiResDprCap) || 0
   const raw = device.descriptor.deviceScaleFactor || 1
   return cap > 0 ? Math.min(raw, cap) : raw
+}
+
+/**
+ * 实时帧 DPR：设备模拟和静态截图仍用 effDpr，只有推流帧按此上限降采样。
+ * 0/未配置表示不额外限制，保持原行为。
+ */
+function frameDpr(device: DeviceProfile): number {
+  const full = effDpr(device)
+  const cap = Number(cfg.frameDprCap) || 0
+  return cap > 0 ? Math.min(full, cap) : full
 }
 
 /**
@@ -1396,6 +1406,8 @@ export async function executeDeviceRun(
   let detachFatal: (() => void) | null = null
   let frameTimer: ReturnType<typeof setInterval> | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
+  /** 实时帧降采样 clip；无观看者/横屏时不用，静态截图始终全 DPR */
+  let frameClip: { x: number; y: number; width: number; height: number; scale: number } | undefined
   let onViewers: ((p: { runId: string; deviceIdx: number; count: number }) => void) | null = null
 
   try {
@@ -1410,7 +1422,8 @@ export async function executeDeviceRun(
     // 唯一帧源：Page.captureScreenshot。screencast 只有 1x CSS 帧，拿不到真 3x 物理像素；
     // captureScreenshot 按 surface 的 DPR 出图。代价是每张都要全 surface copy + 编码，
     // 因此串行抓帧 + 按画面变化自适应帧率 + 交互窗口让路给输入。
-    const IDLE_GRACE_MS = 15_000
+    // 无人观看时尽快停抓帧：3x JPEG 编码非常吃 CPU，15s 宽限会白白拖低游戏帧率
+    const IDLE_GRACE_MS = 3_000
     const recording = !!cfg.recordingEnabled
     let frameMode: 'active' | 'sparse' | 'paused' = 'active'
     let viewers = viewerCount(runId, deviceIdx)
@@ -1486,6 +1499,7 @@ export async function executeDeviceRun(
             // 可能未产出内容，抓到纯白帧。按 view 抓仍保留 CDP 的 DPR 物理像素。
             format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: false, captureBeyondViewport: false,
             optimizeForSpeed: true,
+            ...(frameClip ? { clip: frameClip } : {}),
           }) as { data?: string }
           if (shot.data && !sessionDead) {
             const buf = Buffer.from(shot.data, 'base64')
@@ -1574,19 +1588,51 @@ export async function executeDeviceRun(
       })
     })
 
-    const actual = await session.page.evaluate(() => ({
-      width: window.innerWidth,
-      height: window.innerHeight,
-      dpr: window.devicePixelRatio,
-    }))
-    dr.actualViewport = actual
+    const actual = await session.page.evaluate(() => {
+      const vv = window.visualViewport
+      return {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        dpr: window.devicePixelRatio,
+        visualScale: vv?.scale || 1,
+        pageX: (vv as any)?.pageLeft ?? (vv as any)?.pageX ?? window.scrollX,
+        pageY: (vv as any)?.pageTop ?? (vv as any)?.pageY ?? window.scrollY,
+      }
+    })
+    // innerWidth 在 commit 后可能是布局视口（980×2130，meta viewport 尚未生效），
+    // 也可能是可视视口（440×956）。统一换算成可视视口，实测值才稳定可比。
+    const visualWidth = Math.round(actual.width * actual.visualScale)
+    const visualHeight = Math.round(actual.height * actual.visualScale)
+    dr.actualViewport = { width: visualWidth, height: visualHeight, dpr: actual.dpr }
     const configured = device.descriptor.viewport
     const capped = effDpr(device)
     const capNote = capped < (device.descriptor.deviceScaleFactor || 1) ? `（DPR 上限 ${capped}x）` : ''
+    const layoutNote = (visualWidth !== actual.width || visualHeight !== actual.height)
+      ? `（布局 ${actual.width}×${actual.height}）`
+      : ''
     emitEvent(run, dr, deviceIdx, {
       ts: Date.now(), level: 'info', type: 'viewport',
-      text: `配置 ${configured.width}×${configured.height} @${capped}x${capNote} ｜ 实测 ${actual.width}×${actual.height} @${actual.dpr}x`,
+      text: `配置 ${configured.width}×${configured.height} @${capped}x${capNote} ｜ 实测 ${visualWidth}×${visualHeight} @${actual.dpr}x${layoutNote}`,
     })
+
+    // 实时帧按 frameDprCap 降采样：clip 坐标用布局视口，scale 乘以 DPR 比例，
+    // 输出像素 = innerWidth × visualScale × liveDpr，静态截图/录屏仍用全 DPR。
+    const liveDpr = frameDpr(device)
+    dr.liveDpr = liveDpr
+    // visualViewport 缺失且 innerWidth 是布局视口时不能用 clip，否则会截出比全分辨率更大的图
+    if (liveDpr < actual.dpr && (actual.visualScale < 0.99 || actual.width <= configured.width * 1.05)) {
+      frameClip = {
+        x: actual.pageX,
+        y: actual.pageY,
+        width: actual.width,
+        height: actual.height,
+        scale: actual.visualScale * (liveDpr / actual.dpr),
+      }
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'info', type: 'viewport',
+        text: `实时帧降采样 ${actual.dpr}x → ${liveDpr}x（静态截图仍 ${capped}x）`,
+      })
+    }
 
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
     const ctx: StepContext = {
@@ -1608,6 +1654,7 @@ export async function executeDeviceRun(
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
     recorder?.abort()
   } finally {
+    clearFinishSignals(runId, deviceIdx)
     if (dr.status === 'failed') {
       // 失败窗口的末帧常是 about:blank 白屏，清掉以免订阅时永久回放白帧
       clearFrameCache(runId, deviceIdx)

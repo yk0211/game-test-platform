@@ -22,6 +22,10 @@ export default defineNuxtConfig({
     // 设备 DPR：使用 3x 高清视口与 canvas backing store。
     // 运行时用 NUXT_HIRES_DPR_CAP 覆盖；0=不限制。
     hiResDprCap: 3,
+    // 实时推帧 DPR 上限：设备模拟与静态截图仍保持 hiResDprCap（3x 高清），
+    // 仅实时帧按此上限降采样。默认 2x 可少编解码约 55% 像素，显著提升游戏帧率。
+    // 运行时用 NUXT_FRAME_DPR_CAP 覆盖；0=不额外限制。
+    frameDprCap: 2,
     // 帧源：captureScreenshot 抓帧频率。3x 图编码较重，默认从 4fps 起步；
     // 画面持续变化可升到 maxFrameFps，连续静止降到 sparseFps。
     // 实时帧默认 JPEG：3x 单帧编码约 60ms，WebP 约 190ms（体积换延迟，不划算）。

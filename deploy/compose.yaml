@@ -33,6 +33,8 @@ services:
       NUXT_RECORDING_ENABLED: ${NUXT_RECORDING_ENABLED:-false}
       # 设备 DPR：3x 高清
       NUXT_HIRES_DPR_CAP: ${NUXT_HIRES_DPR_CAP:-3}
+      # 实时推帧按 2x 出图；设备模拟/静态截图仍是 3x。设为 0 可关闭降采样。
+      NUXT_FRAME_DPR_CAP: ${NUXT_FRAME_DPR_CAP:-2}
       # 帧源：3x 自适应抓帧。实时帧默认 jpeg（编码快 3 倍），静态截图仍为 webp
       NUXT_FRAME_FORMAT: ${NUXT_FRAME_FORMAT:-jpeg}
       NUXT_FRAME_QUALITY: ${NUXT_FRAME_QUALITY:-78}

@@ -98,10 +98,22 @@ export const getCasesForUser = (ownerId: string): TestCase[] => getCasesAll().fi
  * 导致设备卡在 running/0 事件的问题。
  */
 const runCache = new Map<string, RunRecord>()
+/** 运行记录含完整事件数组，长期不淘汰会持续吃内存；只淘汰已收尾的运行，活跃运行永不逐出 */
+const MAX_RUN_CACHE = 32
+
+function evictRunCache(): void {
+  if (runCache.size <= MAX_RUN_CACHE) return
+  for (const [id, cached] of runCache) {
+    if (cached.status === 'running' || cached.status === 'queued') continue
+    runCache.delete(id)
+    if (runCache.size <= MAX_RUN_CACHE) break
+  }
+}
 
 /** 落盘：把缓存中的对象序列化（调用方修改的是同一引用，故全量写即为最新状态） */
 export function saveRun(run: RunRecord): void {
   runCache.set(run.id, run)
+  evictRunCache()
   writeJSON(join('runs', run.ownerId, `${run.id}.json`), run)
 }
 
@@ -127,6 +139,7 @@ export function getRun(id: string, ownerId?: string): RunRecord | null {
       try {
         run = JSON.parse(readFileSync(fp, 'utf8')) as RunRecord
         runCache.set(id, run)
+        evictRunCache()
         break
       } catch { /* 跳过损坏文件 */ }
     }

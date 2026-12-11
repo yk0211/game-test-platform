@@ -43,7 +43,7 @@ defineExpose({ batchRotate, batchBusy })
           :device-idx="i"
           :name="d.name"
           :viewport="d.viewport"
-          :dpr="d.deviceScaleFactor"
+          :dpr="d.liveDpr || d.deviceScaleFactor"
           :actual-viewport="d.actualViewport"
           :screenshots="d.screenshots"
           :active="active"

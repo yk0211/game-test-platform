@@ -2,6 +2,7 @@ import PQueue from 'p-queue'
 import { browserPoolCapacity } from './browser-pool'
 import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
 import { executeDeviceRun } from './runner'
+import { clearFinishSignals } from './finish-signal'
 import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun, type RunVariables } from '#shared/types'
 
 /**
@@ -169,6 +170,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
     latest.status = allFailed ? 'failed' : 'done'
     latest.finishedAt = Date.now()
     latest.error = failedCount ? `${failedCount} 个窗口失败` : undefined
+    clearFinishSignals(run.id)
     saveRun(latest)
   })
 

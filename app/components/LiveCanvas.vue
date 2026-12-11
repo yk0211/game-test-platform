@@ -24,12 +24,15 @@ const deviceIdx = computed(() => props.deviceIdx)
 /** 横屏状态由服务端持久化；WS 同步后以服务端为准，首次渲染用运行记录里的值 */
 const rotated = computed(() => streamLandscapeSynced.value ? streamLandscape.value : !!props.landscape)
 /**
- * canvas 内部固定尺寸 = 设备物理像素（CSS 视口 × DPR）。
- * 帧源统一为 captureScreenshot 的 3x 图；固定 backing store 后统一缩放铺满，
- * 不随帧尺寸重建画布，避免多实例下的文字闪烁。横屏时宽高互换。
+ * canvas backing store 对齐服务端真实帧像素：配置视口 × 生效 DPR。
+ * 不能用 window.innerWidth：移动端 meta viewport 下它是布局视口（如 980×2130），
+ * 会把 1320×2868 的帧放大到 2940×6390，GPU 内存/解码开销放大约 5 倍且更糊。
+ * 横屏时宽高互换；旧运行没有配置视口时才退回实测值。
  */
 const getBackingSize = (): { width: number; height: number } | null => {
-  const vp = props.actualViewport || (props.viewport ? { ...props.viewport, dpr: props.dpr || 1 } : null)
+  const vp = props.viewport
+    ? { width: props.viewport.width, height: props.viewport.height, dpr: props.dpr || 1 }
+    : props.actualViewport
   if (!vp) return null
   const dpr = Math.max(1, Math.min(4, vp.dpr || 1))
   const w = Math.round(vp.width * dpr)

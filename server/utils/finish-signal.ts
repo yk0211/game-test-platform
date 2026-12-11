@@ -40,7 +40,17 @@ export function waitFinish(runId: string, deviceIdx: number): Promise<void> {
   })
 }
 
-/** 清空残留信号，避免历史信号串台 */
-export function clearFinishSignals(): void {
-  pending.clear()
+/**
+ * 清空残留信号：不传参数全清；传 runId 清该运行；再传 deviceIdx 只清该窗口。
+ * 用例没有 manual 步骤时 publishFinish 的信号无人消费，必须在收尾时主动清理。
+ */
+export function clearFinishSignals(runId?: string, deviceIdx?: number): void {
+  if (runId === undefined) { pending.clear(); return }
+  for (const key of [...pending]) {
+    if (deviceIdx !== undefined) {
+      if (key === keyOf(runId, deviceIdx)) pending.delete(key)
+    } else if (key.startsWith(`${runId}:`)) {
+      pending.delete(key)
+    }
+  }
 }
