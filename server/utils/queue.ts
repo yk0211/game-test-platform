@@ -162,10 +162,13 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
         d.finishedAt = d.finishedAt || Date.now()
       }
     }
-    const allOk = latest.devices.every(d => d.status === 'ok')
-    latest.status = allOk ? 'done' : 'failed'
+    // 整体状态按批次收尾结果汇总：部分窗口失败不再把整次运行标成 failed；
+    // 只有全部窗口都失败时才 failed。失败仍保留在 devices[].status/error 与失败计数里。
+    const failedCount = latest.devices.filter(d => d.status === 'failed').length
+    const allFailed = failedCount === latest.devices.length
+    latest.status = allFailed ? 'failed' : 'done'
     latest.finishedAt = Date.now()
-    if (!allOk) latest.error = `${latest.devices.filter(d => d.status === 'failed').length} 个窗口失败`
+    latest.error = failedCount ? `${failedCount} 个窗口失败` : undefined
     saveRun(latest)
   })
 

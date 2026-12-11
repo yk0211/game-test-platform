@@ -9,10 +9,13 @@ const CONFIG = {
   stepTimeout: Number((args as LoginArgs).stepTimeout) || 15000,
   pollMs: 150,
   pauseMs: 500,
+  countryWaitMs: 8000,      // 等国家代码（+91）等异步初始化完成
+  afterFillMs: 300,         // 输入后留给 onChange/blur 处理的时间
   maxWaitRounds: Math.ceil(15000 / 150),
-  codeWaitRounds: 134,    // 点 Continue 后等验证码页（20s，并发时 OTP 请求可能较慢）
-  codeEnterRounds: 40,    // 确认未提交时回退按 Enter 后再等（6s）
-  loginConfirmRounds: 60, // 点 Log In 后确认登录态（9s）
+  // 以下仅为「防死锁兜底」，正常成功路径由页面状态/URL 变化驱动，不依赖固定延时
+  codeWaitRounds: 600,     // 等验证码页兜底 90s
+  codeEnterRounds: 40,     // 确认未提交时回退按 Enter 后再观察兜底 6s
+  loginConfirmRounds: 600, // 等登录完成兜底 90s
   loginConfirmMinRounds: 20,
   labels: {
     register: 'Login/Register',
@@ -192,15 +195,33 @@ function fail(step: string, err: unknown): ActionResult {
 
 // ---------------------------------------------------------------- 流程步骤
 async function openRegister(): Promise<void> {
+  // 并发慢启动时页面可能还是空白：先等页面有任何可见文本，再找按钮
+  for (let i = 0; i < CONFIG.codeWaitRounds; i++) {
+    const txt = pageText()
+    if (txt && txt.length > 10 && findButton(CONFIG.labels.register)) break
+    await sleep(CONFIG.pollMs)
+  }
   const label = CONFIG.labels.register
   click(await waitFor(() => findButton(label), `${label} 按钮`), `${label} 按钮`)
   await sleep(CONFIG.pauseMs)
 }
 
+/** 等国家代码就绪：页面出现 +<数字> 区号，或国家选择器有值。避免状态码未初始化就提交被判无效号码 */
+async function waitCountryReady(): Promise<void> {
+  const deadline = Date.now() + CONFIG.countryWaitMs
+  const hasCountry = () => /\+\d{1,4}/.test(pageText()) || countryDiag() !== 'no-country-select'
+  while (Date.now() < deadline) {
+    if (hasCountry()) return
+    await sleep(CONFIG.pollMs)
+  }
+  // 超时不阻塞：继续提交，让后续逻辑/游戏自行处理
+}
 let filledDiag = 'n/a'
 async function submitAccount(): Promise<void> {
   const email = await waitFor(() => findInput(CONFIG.labels.email), `${CONFIG.labels.email} 输入框`)
+  await waitCountryReady()
   await fill(email, account)
+  await sleep(CONFIG.afterFillMs) // 让 React onChange/blur 完成
   filledDiag = `${inputDiag(email)}；国家=${countryDiag()}`
   const cont = CONFIG.labels.continue
   click(await waitFor(() => findButton(cont), `${cont} 按钮`), `${cont} 按钮`)
@@ -215,29 +236,67 @@ function isSubmitting(btn: Element | null): boolean {
     || norm(btn.getAttribute('aria-busy')) === 'true'
     || (btn as any).disabled === true
 }
+/** 页面是否出现明确的业务错误（失败终态，立即返回不再等） */
+function hasError(): boolean {
+  return /incorrect|invalid|expired|wrong|does not exist|not registered|too many attempts|无效|错误|不正确|已过期/i.test(pageText())
+}
+/** 是否处理中（导航/请求中）——此时不该判失败 */
+function isBusy(): boolean {
+  const t = pageText()
+  return /logging\s*in|\.+\s*$|processing|please wait|loading|submitting|redirecting/i.test(t)
+    || isSubmitting(findButton(CONFIG.labels.continue))
+    || isSubmitting(findButton(CONFIG.labels.login))
+}
+/** 当前 URL（用于检测导航这一最强成功信号） */
+function currentUrl(): string {
+  try { return window.location.href } catch { return '' }
+}
+/** 状态等待：轮询直到 predicate 命中、失败终态出现或兜底超时 */
+async function waitState(
+  success: () => boolean,
+  label: string,
+  rounds: number,
+  opts: { allowEnter?: () => Promise<void>; failOnError?: boolean } = {},
+): Promise<void> {
+  const urlAtStart = currentUrl()
+  let entered = false
+  for (let i = 0; i < rounds; i++) {
+    if (success()) return
+    if (opts.failOnError && hasError()) {
+      throw new Error(`${label} 失败（页面错误提示）；页面文本：${pageText()}`)
+    }
+    // URL 变化是强信号：给了 success 二次机会（页面可能还没渲染完）
+    if (currentUrl() !== urlAtStart && success()) return
+    // 处理中：继续观察；观察一段时间仍未成功且不忙，才回退 Enter（只做一次）
+    if (opts.allowEnter && !isBusy() && !entered && i >= CONFIG.loginConfirmMinRounds) {
+      entered = true
+      await opts.allowEnter()
+    }
+    await sleep(CONFIG.pollMs)
+  }
+  throw new Error(
+    `${label} 超时（兜底 ${rounds * CONFIG.pollMs / 1000}s，页面无明确成功/失败信号）；` +
+    `账号=${account}；填入后=${filledDiag}；URL=${currentUrl()}；当前页面文本：${pageText()}；元素：${dumpInputs()}`,
+  )
+}
 async function waitCodeScreen(): Promise<Element> {
-  // 等待验证码页；期间按钮 loading 说明请求已发出，继续耐心等，绝不重复提交
-  const el = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeWaitRounds)
-  if (el) return el
-
-  const btn = findButton(CONFIG.labels.continue)
-  if (isSubmitting(btn)) {
-    throw new Error(
-      `提交 Continue 后一直处于 loading，未进入验证码界面（${CONFIG.codeWaitRounds * CONFIG.pollMs / 1000}s）；` +
-      `账号=${account}；当前页面文本：${pageText()}`,
-    )
-  }
-  // 20s 后仍未进入且按钮不在 loading：才回退按一次 Enter 提交
+  // 成功信号 = 验证码输入框出现；失败信号 = 页面明确错误；处理中/URL 变化则继续观察。
+  // Enter 回退只在「不在处理中」时做一次，避免重复提交。
   const email = findInput(CONFIG.labels.email)
-  if (email) await pressNative(email, 'Enter')
-  const codeEl = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeEnterRounds)
-  if (!codeEl) {
-    throw new Error(
-      `提交 Continue 后未进入验证码界面（按钮+Enter 均失败）；账号=${account}；` +
-      `填入后=${filledDiag}；当前页面文本：${pageText()}；元素：${dumpInputs()}`,
-    )
-  }
-  return codeEl
+  await waitState(
+    () => !!findInput(CONFIG.labels.code),
+    '进入验证码界面',
+    CONFIG.codeWaitRounds,
+    {
+      failOnError: true,
+      allowEnter: async () => {
+        if (email && typeof (window as any).__gtPress === 'function') {
+          await pressNative(email, 'Enter')
+        }
+      },
+    },
+  )
+  return findInput(CONFIG.labels.code)!
 }
 
 function loginState(): { formGone: boolean; signed: boolean } {
@@ -250,13 +309,16 @@ async function submitCode(codeInput: Element): Promise<void> {
   await fill(codeInput, code)
   const label = CONFIG.labels.login
   click(await waitFor(() => findButton(label), `${label} 按钮`), `${label} 按钮`)
-  // 等表单消失；出现登录态立即通过，或等若干轮后仅凭表单消失也通过（与原逻辑一致）
-  for (let i = 0; i < CONFIG.loginConfirmRounds; i++) {
-    const s = loginState()
-    if (s.formGone && (s.signed || i >= CONFIG.loginConfirmMinRounds)) return
-    await sleep(CONFIG.pollMs)
-  }
-  throw new Error(`点击 Log In 后未确认登录完成（表单未消失也未出现登录态）；页面文本：${pageText()}`)
+  // 成功信号 = 出现登录态或表单消失；失败信号 = 验证码错误等；处理中/URL 变化继续观察。
+  await waitState(
+    () => {
+      const s = loginState()
+      return s.signed || s.formGone
+    },
+    '登录完成',
+    CONFIG.loginConfirmRounds,
+    { failOnError: true },
+  )
 }
 
 // ---------------------------------------------------------------- 主流程

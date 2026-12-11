@@ -34,7 +34,10 @@ export const COCOS_BRIDGE_SOURCE = /* js */ `
     if (document.readyState !== 'complete' && document.readyState !== 'interactive') return false
     var style = window.getComputedStyle(document.body)
     if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
-    return document.body.children.length > 0 || !!document.body.textContent.trim()
+    var text = (document.body.innerText || document.body.textContent || '').trim()
+    // 只要求有实际可见文本，排除只有骨架/loader 的空壳；并发下慢启动的页面不会过早判就绪
+    if (text.length < 20) return false
+    return document.body.children.length > 0
   }
 
   api.canvasRect = function () {

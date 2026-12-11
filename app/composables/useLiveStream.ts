@@ -19,6 +19,8 @@ export function useLiveStream(
   /** 是否已收到服务端旋转状态；未收到前使用运行记录里的值 */
   const landscapeSynced = ref(false)
   const connected = ref(false)
+  /** 是否已画出过画面；用于区分「还没收到帧」与「跑完但无画面」 */
+  const hasFrame = ref(false)
   let ws: WebSocket | null = null
   let url: string | null = null
   interface TakeoverResult { key?: string; text?: string }
@@ -62,6 +64,7 @@ export function useLiveStream(
   function paint(bmp: ImageBitmap) {
     const el = canvas.value
     if (!el) { bmp.close(); return }
+    hasFrame.value = true
     // backing store 尺寸固定：所有帧都缩放铺满同一尺寸，
     // 不随帧尺寸重建画布，避免文字闪烁。
     const bs = getBackingSize?.()
@@ -167,6 +170,7 @@ export function useLiveStream(
     ws = null
     url = null
     connected.value = false
+    hasFrame.value = false
     for (const requestId of [...pendingTakeovers.keys()]) settleTakeover(requestId, '连接已断开')
     for (const requestId of [...pendingCommands.keys()]) settleCommand(requestId, '连接已断开')
   }
@@ -278,7 +282,7 @@ export function useLiveStream(
   onUnmounted(disconnect)
   watch([runId, deviceIdx], connect)
 
-  return { canvas, events, status, landscape, landscapeSynced, connected, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
+  return { canvas, events, status, landscape, landscapeSynced, connected, hasFrame, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
 }
 
 /** 设备窗口命令按钮配置（全局共享一次请求，表达式不下发到前端） */

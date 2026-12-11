@@ -3,7 +3,7 @@ import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
-import { broadcastFrame, frameHash } from './frame-cache'
+import { broadcastFrame, clearFrameCache, frameHash } from './frame-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
 import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
@@ -293,6 +293,43 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }))
 
   /**
+   * 触摸事件单独走一条串行链：touchStart/move/end 必须按到达顺序被渲染进程消费。
+   * 高频 move 在 8ms 窗口内只保留最新坐标，避免渲染慢时 CDP 队列堆积、
+   * touchEnd 排在几十个 move 后面才送达（表现为滑动发飘、松手延迟）。
+   */
+  const TOUCH_MOVE_COALESCE_MS = 8
+  let touchChain: Promise<void> = Promise.resolve()
+  /** 每指只留最新坐标：多指时不能互相覆盖 */
+  const pendingMoves = new Map<number, { x: number; y: number }>()
+  let moveTimer: ReturnType<typeof setTimeout> | null = null
+
+  function flushPendingMoves() {
+    moveTimer = null
+    const moves = [...pendingMoves.entries()]
+    pendingMoves.clear()
+    if (!moves.length) return
+    touchChain = touchChain.then(async () => {
+      for (const [pointerId, p] of moves) await dragMove(pointerId, p.x, p.y)
+    }).catch(() => {})
+  }
+
+  function queueTouchMove(pointerId: number, x: number, y: number) {
+    pendingMoves.set(pointerId, { x, y })
+    if (!moveTimer) moveTimer = setTimeout(flushPendingMoves, TOUCH_MOVE_COALESCE_MS)
+  }
+
+  /** 非 move 的触摸动作：先把已缓存的各指 move 发出去，再执行本动作，保证终点准确 */
+  function queueTouchTask(task: () => Promise<void> | void) {
+    if (moveTimer) { clearTimeout(moveTimer); moveTimer = null }
+    const moves = [...pendingMoves.entries()]
+    pendingMoves.clear()
+    touchChain = touchChain.then(async () => {
+      for (const [pointerId, p] of moves) await dragMove(pointerId, p.x, p.y)
+      await task()
+    }).catch(() => {})
+  }
+
+  /**
    * 统一输入调度器：所有接管动作（拖拽/键盘/点击/滑动）走同一入口。
    * - 高频 dragMove 可合并：同一指针只保留最新坐标，避免 30fps 输入在网络/CDP 慢时堆积。
    * - 其余动作按到达顺序执行；CDP 同 session 保证命令有序，不逐条 await 往返。
@@ -369,9 +406,10 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
    * 只有拖拽进行中用长静默期保护手势；松手/点击/键盘是离散事件，用短静默期并立即补帧。
    */
   function dispatchInput(action: string, job: InputJob) {
-    const inDrag = action === 'dragStart' || action === 'dragMove'
-    markInput(run.id, deviceIdx, inDrag ? 'touch' : 'key')
-    if (!inDrag) kickFrameAfterKey()
+    // dragEnd/swipe 也是手势：在 touchEnd 真正下发前保持静默，避免抓帧插进手势时序
+    const inGesture = action === 'dragStart' || action === 'dragMove' || action === 'dragEnd' || action === 'swipe'
+    markInput(run.id, deviceIdx, inGesture ? 'touch' : 'key')
+    if (!inGesture) kickFrameAfterKey()
     submitInput(job)
   }
 
@@ -417,7 +455,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   function releaseDrag() {
     if (deviceHasTouch) {
       for (const id of Array.from(activeTouches.keys())) {
-        submitInput({ run: () => dragEnd(id) })
+        submitInput({ run: () => queueTouchTask(() => dragEnd(id)) })
       }
     } else if (mouseDragging) {
       submitInput({ run: () => dragEnd(0) })
@@ -740,15 +778,21 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
 
     // 所有交互输入统一经 dispatchInput：打标 + 补帧 + 合并 + 超时
     if (msg.action === 'dragStart' && msg.pointerId !== undefined && msg.x !== undefined && msg.y !== undefined) {
-      dispatchInput(msg.action, { run: () => dragStart(msg.pointerId!, msg.x!, msg.y!) })
+      dispatchInput(msg.action, { run: () => queueTouchTask(() => dragStart(msg.pointerId!, msg.x!, msg.y!)) })
     } else if (msg.action === 'dragMove' && msg.pointerId !== undefined && msg.x !== undefined && msg.y !== undefined) {
-      // 高频移动可合并：同一指针只保留最新坐标，杜绝队列堆积
+      // 高频移动在服务端 8ms 窗口内合并，只把最新坐标写进触摸串行链
       dispatchInput(msg.action, {
         coalesceKey: `move:${msg.pointerId}`,
-        run: () => dragMove(msg.pointerId!, msg.x!, msg.y!),
+        run: () => { queueTouchMove(msg.pointerId!, msg.x!, msg.y!) },
       })
     } else if (msg.action === 'dragEnd' && msg.pointerId !== undefined) {
-      dispatchInput(msg.action, { run: () => dragEnd(msg.pointerId!) })
+      dispatchInput(msg.action, {
+        run: () => queueTouchTask(async () => {
+          await dragEnd(msg.pointerId!)
+          markInput(run.id, deviceIdx, 'key')
+          kickFrameAfterKey()
+        }),
+      })
     } else if (msg.action === 'keyDown' && msg.key) {
       keyboardDown(msg.key, msg.modifiers ?? NO_MODIFIERS)
     } else if (msg.action === 'keyUp' && msg.key) {
@@ -768,7 +812,13 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     } else if (msg.action === 'swipe'
       && msg.fromX !== undefined && msg.fromY !== undefined
       && msg.toX !== undefined && msg.toY !== undefined) {
-      dispatchInput(msg.action, { run: () => swipeAt(session, deviceHasTouch, msg.fromX, msg.fromY, msg.toX, msg.toY) })
+      dispatchInput(msg.action, {
+        run: async () => {
+          await swipeAt(session, deviceHasTouch, msg.fromX!, msg.fromY!, msg.toX!, msg.toY!)
+          markInput(run.id, deviceIdx, 'key')
+          kickFrameAfterKey()
+        },
+      })
     } else if (msg.action === 'key' && msg.key) {
       const key = msg.key
       dispatchInput(msg.action, {
@@ -806,12 +856,43 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     bus.off(cmdTopic, cmdHandler as any)
     session.page.off('framenavigated', onNavigate)
     stopWeakGlitch()
+    if (moveTimer) { clearTimeout(moveTimer); moveTimer = null }
+    pendingMoves.clear()
     releaseDrag()
     releaseKeyboard()
   }
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+/**
+ * 初始导航重试：远端偶发「请求一直挂着、超时内不 commit」（无 DNS/TLS 失败码），
+ * 单次 goto 会直接把窗口判失败并留下 about:blank 白帧。拆成多次短超时并重置页面再试。
+ */
+async function gotoWithRetry(
+  page: Page,
+  url: string,
+  onRetry: (attempt: number, err: unknown, ms: number) => void,
+  attempts = 3,
+  timeoutMs = 20_000,
+): Promise<void> {
+  let lastErr: unknown
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const started = Date.now()
+    try {
+      await page.goto(url, { waitUntil: 'commit', timeout: timeoutMs })
+      return
+    } catch (err) {
+      lastErr = err
+      if (attempt === attempts) break
+      onRetry(attempt, err, Date.now() - started)
+      // 取消挂起的导航，避免下一次 goto 与旧请求竞争
+      await page.goto('about:blank', { waitUntil: 'commit', timeout: 5000 }).catch(() => {})
+      await sleep(300)
+    }
+  }
+  throw lastErr
+}
 
 /** 根据设备是否支持触控选择点击方式，避免非触屏 context 调 touchscreen 报错 */
 async function tapAt(page: Page, hasTouch: boolean, x: number, y: number) {
@@ -1401,7 +1482,9 @@ export async function executeDeviceRun(
           if (sessionDead || frameMode === 'paused' || isInputActive(run.id, deviceIdx)) return
           const startedAt = Date.now()
           const shot = await captureCdp.send('Page.captureScreenshot', {
-            format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: true, captureBeyondViewport: false,
+            // 不用 fromSurface：多 Context 共用一个 Chrome 时，非前台 target 的 surface
+            // 可能未产出内容，抓到纯白帧。按 view 抓仍保留 CDP 的 DPR 物理像素。
+            format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: false, captureBeyondViewport: false,
             optimizeForSpeed: true,
           }) as { data?: string }
           if (shot.data && !sessionDead) {
@@ -1481,7 +1564,15 @@ export async function executeDeviceRun(
     if (viewers === 0) scheduleIdle()
 
     attachCollectors(run, dr, deviceIdx, session.page)
-    await session.page.goto(game.url, { waitUntil: 'domcontentloaded', timeout: 60_000 })
+    // 用 commit 而非 domcontentloaded：远程站点慢时不必等整页 DOM 就绪，
+    // 页面尽早开始加载/推帧，后续 waitReady 步骤会等 DOM 真正可用。
+    // 单次导航偶发「请求挂着不 commit」，多次短超时重试比一次长等待更容易恢复。
+    await gotoWithRetry(session.page, game.url, (attempt, err, ms) => {
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'warn', type: 'navigate',
+        text: `导航第 ${attempt} 次 ${ms}ms 未 commit，重试：${err instanceof Error ? err.message : String(err)}`,
+      })
+    })
 
     const actual = await session.page.evaluate(() => ({
       width: window.innerWidth,
@@ -1517,6 +1608,10 @@ export async function executeDeviceRun(
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
     recorder?.abort()
   } finally {
+    if (dr.status === 'failed') {
+      // 失败窗口的末帧常是 about:blank 白屏，清掉以免订阅时永久回放白帧
+      clearFrameCache(runId, deviceIdx)
+    }
     if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
     if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
     if (onViewers) { bus.off(viewerTopic(runId, deviceIdx), onViewers); onViewers = null }

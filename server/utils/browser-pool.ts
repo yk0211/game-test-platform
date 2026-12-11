@@ -10,6 +10,8 @@ interface ChromeSlot {
   endpoint: string
   browser: Browser | null
   contexts: Set<BrowserContext>
+  /** 正在 newContext 的数量：并发选槽时立即占位，避免都挤到第一个 slot */
+  pending: number
   limit: number
   healthy: boolean
   lastCheckAt: number
@@ -73,6 +75,7 @@ async function connectSlot(slot: ChromeSlot): Promise<void> {
   const browser = await connectChrome(slot.endpoint)
   slot.browser = browser
   slot.contexts.clear()
+  slot.pending = 0
   slot.healthy = true
   slot.lastCheckAt = Date.now()
   browser.on('disconnected', () => markUnhealthy(slot, '浏览器连接断开'))
@@ -119,7 +122,7 @@ export async function initBrowserPool(): Promise<void> {
     const { endpoints, limit, healthIntervalMs } = poolConfig()
     for (const endpoint of endpoints) {
       const slot: ChromeSlot = {
-        endpoint, browser: null, contexts: new Set(), limit,
+        endpoint, browser: null, contexts: new Set(), pending: 0, limit,
         healthy: false, lastCheckAt: 0, connecting: null,
       }
       slots.push(slot)
@@ -143,10 +146,13 @@ export async function initBrowserPool(): Promise<void> {
   return initPromise
 }
 
+function slotLoad(s: ChromeSlot): number {
+  return s.contexts.size + s.pending
+}
 function pickSlot(): ChromeSlot | null {
-  const candidates = slots.filter(s => s.healthy && s.browser && s.contexts.size < s.limit)
+  const candidates = slots.filter(s => s.healthy && s.browser && slotLoad(s) < s.limit)
   if (!candidates.length) return null
-  candidates.sort((a, b) => (a.contexts.size / a.limit) - (b.contexts.size / b.limit) || a.contexts.size - b.contexts.size)
+  candidates.sort((a, b) => (slotLoad(a) / a.limit) - (slotLoad(b) / b.limit) || slotLoad(a) - slotLoad(b))
   return candidates[0] ?? null
 }
 
@@ -162,14 +168,17 @@ export async function acquireBrowserContext(options: BrowserContextOptions): Pro
   while (true) {
     const slot = pickSlot()
     if (slot && slot.browser) {
+      slot.pending++ // 立即占位，后续并发请求会看到负载并选其它 slot
       let context: BrowserContext
       try {
         context = await slot.browser.newContext(options)
       } catch (err) {
+        slot.pending--
         markUnhealthy(slot, `newContext 失败：${err instanceof Error ? err.message : String(err)}`)
         void rebuildSlot(slot).catch(() => {})
         continue
       }
+      slot.pending--
       slot.contexts.add(context)
       let released = false
       return {
@@ -206,6 +215,7 @@ export function browserPoolStatus() {
       endpoint: s.endpoint,
       healthy: s.healthy,
       activeContexts: s.contexts.size,
+      pending: s.pending,
       limit: s.limit,
       lastCheckAt: s.lastCheckAt,
     })),

@@ -36,13 +36,15 @@ const getBackingSize = (): { width: number; height: number } | null => {
   const h = Math.round(vp.height * dpr)
   return rotated.value ? { width: h, height: w } : { width: w, height: h }
 }
-const { canvas, status, connected, landscape: streamLandscape, landscapeSynced: streamLandscapeSynced, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
+const { canvas, status, connected, hasFrame: streamHasFrame, landscape: streamLandscape, landscapeSynced: streamLandscapeSynced, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, finish, drawStill } = useLiveStream(runId, deviceIdx, getBackingSize)
 
 /** 单设备已收尾（ok/failed）后不再允许从设备墙进入该设备日志 */
 const deviceEnded = computed(() =>
   props.deviceStatus === 'ok' || props.deviceStatus === 'failed' ||
   status.value === 'ok' || status.value === 'failed'
 )
+/** 失败窗口即使曾收到白帧，也用明确占位覆盖，避免误以为画面还在加载 */
+const deviceFailed = computed(() => props.deviceStatus === 'failed' || status.value === 'failed')
 const canOpenLogs = computed(() => props.active && !deviceEnded.value)
 
 /** 点击「日志」：通知父组件切到日志 tab 并定位到本设备 */
@@ -242,9 +244,9 @@ function toViewportPoint(clientX: number, clientY: number): { x: number; y: numb
  * 每个触点独立跟踪（pointerId 作为标识），因此多指和多路窗口互不干扰。
  * 原地按下抬起（无 move）会被浏览器合成 click，等价于一次 tap。
  */
-// 32ms(≈30fps) 的输入采样已足够贴合手指；服务端抓帧约 6fps，
-// 更密的 CDP 调用只会让队列积压，多实例下反而让滑动更卡。
-const DRAG_THROTTLE_MS = 32
+// 16ms(≈60fps) 贴近浏览器 pointer 事件节奏；服务端再用 8ms 窗口合并多余 move，
+// 既保留跟手坐标，又不让 CDP touch 队列堆积。
+const DRAG_THROTTLE_MS = 16
 const activePointers = new Map<number, { x: number; y: number; lastMoveAt: number }>()
 
 function onPointerDown(ev: PointerEvent) {
@@ -436,6 +438,9 @@ async function finishTest() {
         />
       </div>
       <div v-if="!connected" class="overlay">连接中…</div>
+      <div v-else-if="deviceEnded && (deviceFailed || !streamHasFrame)" class="overlay overlay--empty">
+        {{ deviceFailed ? '运行失败，无可用画面' : '暂无画面（未抓到实时帧）' }}
+      </div>
       <div v-if="recording" class="rec-badge">● 录制中</div>
     </div>
     <div class="tile__controls tile__controls--actions">
@@ -483,6 +488,7 @@ async function finishTest() {
 </template>
 
 <style scoped>
+.overlay--empty { padding: 4px 10px; border-radius: 6px; background: color-mix(in oklab, var(--surface) 88%, transparent); }
 /* 键盘直控：聚焦中的画面加一圈提示，避免用户不知道按键发给哪一路 */
 .tile canvas.focused { outline: 2px solid var(--accent, #4f9cf9); outline-offset: -2px; }
 .tile__controls--actions { flex-wrap: nowrap; gap: 4px; }
