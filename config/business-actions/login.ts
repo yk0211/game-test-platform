@@ -10,8 +10,8 @@ const CONFIG = {
   pollMs: 150,
   pauseMs: 500,
   maxWaitRounds: Math.ceil(15000 / 150),
-  codeWaitRounds: 20,     // 点 Continue 后等验证码页（3s）
-  codeEnterRounds: 33,    // 回退按 Enter 后再等（5s）
+  codeWaitRounds: 134,    // 点 Continue 后等验证码页（20s，并发时 OTP 请求可能较慢）
+  codeEnterRounds: 40,    // 确认未提交时回退按 Enter 后再等（6s）
   loginConfirmRounds: 60, // 点 Log In 后确认登录态（9s）
   loginConfirmMinRounds: 20,
   labels: {
@@ -207,21 +207,37 @@ async function submitAccount(): Promise<void> {
   await sleep(CONFIG.pauseMs)
 }
 
+/** Continue 是否处于提交中（文本出现 ...、aria-busy、disabled）——此时不能再点/按 Enter */
+function isSubmitting(btn: Element | null): boolean {
+  if (!btn) return false
+  const text = norm(btn.textContent || btn.value || '')
+  return /\.\.\.|…|loading|submitting|pending/.test(text)
+    || norm(btn.getAttribute('aria-busy')) === 'true'
+    || (btn as any).disabled === true
+}
 async function waitCodeScreen(): Promise<Element> {
-  let el = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeWaitRounds)
-  if (!el) {
-    // 回退：在账号框用原生 Enter 提交（部分表单 Enter 才 submit）
-    const email = findInput(CONFIG.labels.email)
-    if (email) await pressNative(email, 'Enter')
-    el = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeEnterRounds)
+  // 等待验证码页；期间按钮 loading 说明请求已发出，继续耐心等，绝不重复提交
+  const el = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeWaitRounds)
+  if (el) return el
+
+  const btn = findButton(CONFIG.labels.continue)
+  if (isSubmitting(btn)) {
+    throw new Error(
+      `提交 Continue 后一直处于 loading，未进入验证码界面（${CONFIG.codeWaitRounds * CONFIG.pollMs / 1000}s）；` +
+      `账号=${account}；当前页面文本：${pageText()}`,
+    )
   }
-  if (!el) {
+  // 20s 后仍未进入且按钮不在 loading：才回退按一次 Enter 提交
+  const email = findInput(CONFIG.labels.email)
+  if (email) await pressNative(email, 'Enter')
+  const codeEl = await waitUntil(() => findInput(CONFIG.labels.code), CONFIG.codeEnterRounds)
+  if (!codeEl) {
     throw new Error(
       `提交 Continue 后未进入验证码界面（按钮+Enter 均失败）；账号=${account}；` +
       `填入后=${filledDiag}；当前页面文本：${pageText()}；元素：${dumpInputs()}`,
     )
   }
-  return el
+  return codeEl
 }
 
 function loginState(): { formGone: boolean; signed: boolean } {

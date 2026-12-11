@@ -78,13 +78,16 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     await context.exposeBinding('__gtFill', async (source, selector: string, value: string) => {
       try {
         const loc = source.frame.locator(selector).first()
-        await loc.click({ timeout: 8000 })
-        // 清空后用真实逐键输入：pressSequentially 会发 keydown/keypress/input/keyup，
-        // 带格式化/掩码的 React 表单只认这种事件流，fill(insertText) 无法更新其内部 state。
-        await loc.press('ControlOrMeta+A')
-        await loc.press('Backspace')
-        await loc.pressSequentially(value, { timeout: 8000 })
-        return true
+        // fill 一次性写入并派发完整 input 事件；逐字符 pressSequentially 在受控/OTP 组件上
+        // 会被重渲染打断（表现为只录入 3~4 位），因此这里用 fill 并读回校验。
+        await loc.fill(value, { timeout: 8000 })
+        const actual = await loc.inputValue()
+        if (actual === value) return true
+        // 值不完整（组件格式化/延迟渲染）：再 fill 一次并短暂等待后复查
+        await loc.fill('', { timeout: 8000 })
+        await loc.fill(value, { timeout: 8000 })
+        await new Promise(r => setTimeout(r, 200))
+        return (await loc.inputValue()) === value
       } catch {
         return false
       }

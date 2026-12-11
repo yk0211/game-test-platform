@@ -196,7 +196,7 @@ export interface CreateRunInput {
   deviceIds: string[]
   /** 每个设备画像开几个独立窗口，默认 1，范围 1–6；单次总实例数不超过 6 */
   instances?: number
-  /** 批量变量：每台设备一组，元素个数必须等于 deviceIds.length；该设备多窗口时共用同组 */
+  /** 批量变量：与展开后的实例一一对应，元素个数必须等于 deviceIds.length × instances */
   variables?: RunVariables[]
 }
 

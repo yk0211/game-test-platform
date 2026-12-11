@@ -47,7 +47,7 @@ const deviceGroups = computed(() => {
 })
 const selectedDevices = computed(() => (devices.value || []).filter(d => selectedDeviceIds.value.includes(d.id)))
 
-// 批量变量：JSON 数组，元素个数必须等于设备个数（每组变量对应一台设备）
+// 批量变量：JSON 数组，元素个数必须等于「设备数 × 独立窗口数」，与每个实例一一对应
 const variablesText = ref('')
 const variableInput = computed(() => {
   const text = variablesText.value.trim()
@@ -62,11 +62,11 @@ const variableInput = computed(() => {
       }
       rows.push(item as RunVariables)
     }
-    const deviceCount = selectedDeviceIds.value.length
-    if (!rows.length) return { rows, error: deviceCount ? `数组不能为空，需填 ${deviceCount} 组（每台设备一组）` : '请先选择设备' }
-    if (!deviceCount) return { rows, error: `变量有 ${rows.length} 组，但未选择设备` }
-    if (rows.length !== deviceCount) {
-      return { rows, error: `变量组数必须等于设备个数：当前 ${rows.length} 组，设备 ${deviceCount} 台` }
+    const total = totalInstances.value
+    if (!rows.length) return { rows, error: total ? `数组不能为空，需填 ${total} 组（设备数 × 窗口数）` : '请先选择设备' }
+    if (!total) return { rows, error: `变量有 ${rows.length} 组，但未选择设备` }
+    if (rows.length !== total) {
+      return { rows, error: `变量组数必须等于实例数：当前 ${rows.length} 组，需要 ${total} 组（${selectedDeviceIds.value.length} 台 × ${instances.value} 窗口）` }
     }
     return { rows, error: '' }
   } catch (err: any) {
@@ -419,15 +419,15 @@ watch(
             v-model="variablesText"
             rows="5"
             spellcheck="false"
-            placeholder='[{"account":"u001"},{"account":"u002"}]'
+            placeholder='[{"account":"8554662777"},{"account":"8344555687"}]'
           />
         </div>
         <p class="hint hint--small" :class="{ 'hint--error': variableInput.error }">
           {{ variableInput.error
             ? variableInput.error
             : variableInput.rows.length
-              ? `已填 ${variableInput.rows.length} 组，与 ${selectedDeviceIds.length} 台设备一一对应；用例中用 \${account} 引用`
-              : '不填则不自动登录；每组变量对应一台设备，用例中用 ${account} 引用' }}
+              ? `已填 ${variableInput.rows.length} 组，与 ${selectedDeviceIds.length} 台 × ${instances.value} 窗口一一对应；用例中用 \${account} 引用`
+              : '不填则不自动登录；每组填 account 即可，验证码默认 888888（可用 code 覆盖）' }}
         </p>
         <details v-if="availableActions.length" class="action-help">
           <summary>可用通用动作（{{ availableActions.length }}）· 点击展开</summary>

@@ -3,7 +3,7 @@
 # 流程：
 #   1) 点 Login/Register 按钮
 #   2) 在 Email/Mobile 输入框填账号 → 点 Continue
-#   3) 在 Verification code 输入框填验证码（默认 888888）→ 点 Log In
+#   3) 在 Verification code 输入框填验证码（由批量变量的 code 提供真实 OTP）→ 点 Log In
 #
 # 元素匹配：name / aria-label / placeholder / id / data-name / data-testid / title / 按钮文本，
 # 精确优先，其次包含匹配（大小写不敏感）。React 受控输入框用原生 value setter + input/change。
@@ -18,7 +18,7 @@ params:
     label: 账号（邮箱或手机号）
     required: true
   - name: code
-    label: 验证码
+    label: 验证码（测试环境固定 888888）
     default: "888888"
   - name: stepTimeout
     label: 每步等待元素超时（毫秒）
