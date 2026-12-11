@@ -73,6 +73,31 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     // 网络守卫：包装 WebSocket，使“断线”能关闭已建立的长连接（CDP offline 拦不住存量连接）
     await context.addInitScript({ content: NET_GUARD_SOURCE })
     const page = await context.newPage()
+    // 业务动作的原生输入通道：页面脚本里 JS 模拟的 input 事件对带格式的 React 表单不可靠，
+    // 这里把 fill 交回 Playwright 在 Node 侧用 locator.fill()（走 CDP 真实输入）执行。
+    await context.exposeBinding('__gtFill', async (source, selector: string, value: string) => {
+      try {
+        const loc = source.frame.locator(selector).first()
+        await loc.click({ timeout: 8000 })
+        // 清空后用真实逐键输入：pressSequentially 会发 keydown/keypress/input/keyup，
+        // 带格式化/掩码的 React 表单只认这种事件流，fill(insertText) 无法更新其内部 state。
+        await loc.press('ControlOrMeta+A')
+        await loc.press('Backspace')
+        await loc.pressSequentially(value, { timeout: 8000 })
+        return true
+      } catch {
+        return false
+      }
+    })
+    // 原生按键：业务动作可在输入框里触发 Enter 等键，走 Playwright 真实键盘事件
+    await context.exposeBinding('__gtPress', async (source, selector: string, key: string) => {
+      try {
+        await source.frame.locator(selector).first().press(key, { timeout: 8000 })
+        return true
+      } catch {
+        return false
+      }
+    })
     const cdp = await context.newCDPSession(page)
     // 截图走独立会话：同 target 上第二条 CDP 通道，避免 Page.captureScreenshot 的编码
     // 与 Input.dispatchTouchEvent 在同一条 session 上串行排队（表现为点击/拖拽延迟）。
@@ -967,9 +992,16 @@ async function runBusinessAction(page: Page, action: BusinessAction, args: Recor
       if (raw === null) continue // 约定：undefined = 本 frame 不处理（还没开始操作，可安全换 frame）
       return raw as { ok?: boolean; data?: unknown; error?: string }
     } catch (err: any) {
+      const msg = err?.message || String(err)
+      // 提交类动作（如点 Log In）成功后页面会跳转，导致 evaluate 上下文被销毁。
+      // 这类 action 显式声明 successOnNavigation 后，把导航视为成功信号：等页面稳定即返回。
+      if (action.successOnNavigation && /execution context was destroyed|navigat|detached/i.test(msg)) {
+        try { await page.waitForLoadState('domcontentloaded', { timeout: 10_000 }) } catch { /* 导航可能已完成 */ }
+        return { ok: true, data: { navigated: true } }
+      }
       // 脚本抛错说明已在该 frame 开始操作（如点了 Login/Register），换 frame 重跑会重复副作用、污染页面状态。
       // 直接把首个错误抛给调用方，便于按真实现场排查。
-      throw new Error(`action ${action.id} 执行失败：${err?.message || String(err)}`)
+      throw new Error(`action ${action.id} 执行失败：${msg}`)
     }
   }
   throw new Error(`action ${action.id} 执行失败：所有 frame 均未处理`)

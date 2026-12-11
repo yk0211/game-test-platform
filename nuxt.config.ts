@@ -6,6 +6,9 @@ export default defineNuxtConfig({
   nitro: {
     preset: 'node-server',
     experimental: { websocket: true },
+    // typescript 是 CJS 包，打进 ESM chunk 会因 __filename 在模块加载时崩溃（所有 API 500）。
+    // 保持为运行时外部依赖，由 Node 以 CJS 方式加载。
+    externals: { external: ['typescript'] },
   },
 
   runtimeConfig: {

@@ -21,8 +21,8 @@ function resolveInstances(raw: number | undefined): number {
 }
 
 /**
- * 把批量变量对齐到展开后的实例：
- *   1 组 → 所有实例共用；设备数 组 → 每台设备的窗口共用；实例数 组 → 一一对应。
+ * 把批量变量对齐到展开后的实例：非空时每组变量对应一台设备，
+ * 该设备的所有窗口共用同一组（避免同账号多开时互相干扰）。
  */
 function alignVariables(
   rows: RunVariables[] | undefined,
@@ -30,15 +30,10 @@ function alignVariables(
   instances: number,
 ): RunVariables[] | undefined {
   if (!rows?.length) return undefined
-  const total = deviceCount * instances
-  if (rows.length === total) return rows
-  if (rows.length === 1) return Array.from({ length: total }, () => ({ ...rows[0]! }))
-  if (rows.length === deviceCount) {
-    return Array.from({ length: total }, (_, i) => ({ ...rows[Math.floor(i / instances)]! }))
+  if (rows.length !== deviceCount) {
+    throw new Error(`批量变量数量 ${rows.length} 与设备数 ${deviceCount} 不一致：每台设备需且仅需一组变量`)
   }
-  throw new Error(
-    `批量变量数量 ${rows.length} 不匹配：需为 1 / ${deviceCount}（设备数）/ ${total}（实例数）组`,
-  )
+  return Array.from({ length: deviceCount * instances }, (_, i) => ({ ...rows[Math.floor(i / instances)]! }))
 }
 
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */

@@ -1,8 +1,14 @@
 <script setup lang="ts">
-import { MAX_INSTANCES_PER_RUN, type Game, type DeviceProfile, type CreateRunInput, type DeviceCategory, type BusinessActionView, type RunVariables } from '#shared/types'
+import { MAX_INSTANCES_PER_RUN, type Game, type DeviceProfile, type CreateRunInput, type DeviceCategory, type BusinessActionView, type RunVariables, type UserPublic } from '#shared/types'
 
 const { data: games, refresh: refreshGames } = await useFetch<Game[]>('/api/games')
 const { data: devices } = await useFetch<DeviceProfile[]>('/api/devices')
+// 当前用户：运行配置按账号隔离（localStorage key 带 userId）
+const { data: currentUser } = await useFetch<UserPublic>('/api/auth/me')
+
+const runConfigKey = computed(() => currentUser.value?.id
+  ? `gametest:last-run-config:${currentUser.value.id}`
+  : '')
 
 const selectedGameId = ref('')
 const selectedDeviceIds = ref<string[]>([])
@@ -41,7 +47,7 @@ const deviceGroups = computed(() => {
 })
 const selectedDevices = computed(() => (devices.value || []).filter(d => selectedDeviceIds.value.includes(d.id)))
 
-// 批量变量：JSON 数组，一行一个实例；1 组共用 / 设备数 组按设备 / 实例数 组按窗口
+// 批量变量：JSON 数组，元素个数必须等于设备个数（每组变量对应一台设备）
 const variablesText = ref('')
 const variableInput = computed(() => {
   const text = variablesText.value.trim()
@@ -56,11 +62,11 @@ const variableInput = computed(() => {
       }
       rows.push(item as RunVariables)
     }
-    if (!rows.length) return { rows: [], error: '数组不能为空' }
-    const deviceCount = Math.max(1, selectedDeviceIds.value.length)
-    const total = Math.max(1, totalInstances.value)
-    if (![1, deviceCount, total].includes(rows.length)) {
-      return { rows, error: `需填 1 / ${deviceCount} / ${total} 组，当前 ${rows.length} 组` }
+    const deviceCount = selectedDeviceIds.value.length
+    if (!rows.length) return { rows, error: deviceCount ? `数组不能为空，需填 ${deviceCount} 组（每台设备一组）` : '请先选择设备' }
+    if (!deviceCount) return { rows, error: `变量有 ${rows.length} 组，但未选择设备` }
+    if (rows.length !== deviceCount) {
+      return { rows, error: `变量组数必须等于设备个数：当前 ${rows.length} 组，设备 ${deviceCount} 台` }
     }
     return { rows, error: '' }
   } catch (err: any) {
@@ -236,6 +242,48 @@ function onDocClick(e: MouseEvent) {
 }
 onMounted(() => document.addEventListener('click', onDocClick))
 onUnmounted(() => document.removeEventListener('click', onDocClick))
+
+// ---- 运行配置持久化：下次进入首页自动恢复上次配置 ----
+function restoreRunConfig() {
+  if (typeof window === 'undefined' || !runConfigKey.value) return
+  try {
+    const raw = window.localStorage.getItem(runConfigKey.value)
+    if (!raw) return
+    const c = JSON.parse(raw)
+    if (typeof c.selectedGameId === 'string') selectedGameId.value = c.selectedGameId
+    if (Array.isArray(c.selectedDeviceIds)) selectedDeviceIds.value = c.selectedDeviceIds.filter((x: any) => typeof x === 'string')
+    if (Number.isInteger(c.instances) && c.instances >= 1 && c.instances <= MAX_INSTANCES_PER_RUN) instances.value = c.instances
+    if (typeof c.variablesText === 'string') variablesText.value = c.variablesText
+    if (typeof c.flowTouched === 'boolean') flowTouched.value = c.flowTouched
+    if (Array.isArray(c.flowSteps)) {
+      const valid = c.flowSteps.filter((s: any) => s && FLOW_PRESETS.some(p => p.key === s.key))
+      if (valid.length) {
+        flowSteps.value = valid.map((s: any) => ({ uid: ++flowSeq, key: s.key, label: s.label, detail: s.detail }))
+      }
+    }
+  } catch { /* 坏数据忽略，用默认配置 */ }
+}
+function saveRunConfig() {
+  if (typeof window === 'undefined' || !runConfigKey.value) return
+  try {
+    window.localStorage.setItem(runConfigKey.value, JSON.stringify({
+      selectedGameId: selectedGameId.value,
+      selectedDeviceIds: selectedDeviceIds.value,
+      instances: instances.value,
+      variablesText: variablesText.value,
+      flowTouched: flowTouched.value,
+      flowSteps: flowSteps.value.map(({ uid, ...rest }) => rest),
+    }))
+  } catch { /* 存储不可用不影响运行 */ }
+}
+onMounted(restoreRunConfig)
+// 同一浏览器切换账号时，恢复到新账号自己的配置
+watch(runConfigKey, () => restoreRunConfig())
+watch(
+  [selectedGameId, selectedDeviceIds, instances, variablesText, flowSteps, flowTouched],
+  () => { if (typeof window !== 'undefined') saveRunConfig() },
+  { deep: true },
+)
 </script>
 
 <template>
@@ -252,8 +300,6 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
       <div class="section-head">
         <h2>运行配置</h2>
       </div>
-
-      <p v-if="toast" class="notice" role="alert">{{ toast }}</p>
 
       <div class="step-grid">
         <div class="card card--rail">
@@ -373,15 +419,15 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
             v-model="variablesText"
             rows="5"
             spellcheck="false"
-            placeholder='[{"account":"u001","password":"p1"},{"account":"u002","password":"p2"}]'
+            placeholder='[{"account":"u001"},{"account":"u002"}]'
           />
         </div>
         <p class="hint hint--small" :class="{ 'hint--error': variableInput.error }">
           {{ variableInput.error
             ? variableInput.error
             : variableInput.rows.length
-              ? `已填 ${variableInput.rows.length} 组：1 组共用 / ${Math.max(1, selectedDeviceIds.length)} 组按设备 / ${Math.max(1, totalInstances)} 组按窗口`
-              : '不填则所有实例使用同一套动作参数；用例中用 ${account} 引用' }}
+              ? `已填 ${variableInput.rows.length} 组，与 ${selectedDeviceIds.length} 台设备一一对应；用例中用 \${account} 引用`
+              : '不填则不自动登录；每组变量对应一台设备，用例中用 ${account} 引用' }}
         </p>
         <details v-if="availableActions.length" class="action-help">
           <summary>可用通用动作（{{ availableActions.length }}）· 点击展开</summary>
@@ -439,12 +485,17 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
           <span>{{ submitting ? '正在启动…' : '启动批量运行' }}</span>
           <span class="launch__arrow" aria-hidden="true">→</span>
         </button>
+        <p v-if="toast" class="notice launch__error" role="alert">{{ toast }}</p>
       </div>
     </section>
   </div>
 </template>
 
 <style scoped>
+.launch__error {
+  flex: 0 0 100%;
+  margin: 0;
+}
 .flow {
   display: flex;
   flex-wrap: wrap;
@@ -539,6 +590,7 @@ onUnmounted(() => document.removeEventListener('click', onDocClick))
 .launch {
   position: relative;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 24px;

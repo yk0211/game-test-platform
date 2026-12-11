@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { createRequire } from 'node:module'
+// typescript 是 CJS 包：用 createRequire 运行时加载，避免被 Nitro 打进 ESM chunk 后
+// 因 __filename 未定义导致整个服务端模块崩溃（表现为所有 API 500）。
+const require = createRequire(import.meta.url)
 import type { BusinessAction, BusinessActionParam, BusinessActionView } from '#shared/types'
 
 /**
@@ -26,12 +30,12 @@ function actionDirs(): string[] {
   return dirs
 }
 
-/** 所有目录的文件签名：路径 + mtime，任一 YAML 变更都会让缓存失效 */
+/** 所有目录的文件签名：YAML 与被引用的 JS 的 mtime 都纳入，改任一个都会热加载 */
 function signature(dirs: string[]): string {
   return dirs.map(dir => {
     try {
       return readdirSync(dir)
-        .filter(f => /\.ya?ml$/i.test(f))
+        .filter(f => /\.ya?ml$/i.test(f) || /\.(js|ts)$/i.test(f))
         .sort()
         .map(f => `${f}:${statSync(resolve(dir, f)).mtimeMs}`)
         .join('|')
@@ -62,12 +66,38 @@ function normalizeParams(raw: any): BusinessActionParam[] | undefined {
   return out.length ? out : undefined
 }
 
-/** 校验并规范化单个动作；坏文件跳过，不让整目录失效 */
-function normalize(raw: any, file: string): BusinessAction | null {
+/** 校验并规范化单个动作；坏文件跳过，不让整目录失效。script 支持内联或 scriptFile 引用同级 js */
+function normalize(raw: any, file: string, dir: string): BusinessAction | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-  if (typeof raw.script !== 'string' || !raw.script.trim()) return null
   const id = typeof raw.id === 'string' && raw.id ? raw.id : basename(file).replace(/\.ya?ml$/i, '')
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null
+
+  let script = ''
+  if (typeof raw.script === 'string' && raw.script.trim()) {
+    script = raw.script
+  } else if (typeof raw.scriptFile === 'string' && raw.scriptFile.trim()) {
+    // 只允许安全文件名（.js / .ts），防止 ../ 路径穿越到业务动作目录之外
+    const jsName = raw.scriptFile.trim()
+    if (!/^[A-Za-z0-9_.-]+\.(js|ts)$/i.test(jsName) || jsName.includes('..')) return null
+    try {
+      const source = readFileSync(resolve(dir, jsName), 'utf8')
+      if (/\.ts$/i.test(jsName)) {
+        // TS 脚本用 typescript 转译成 JS（去类型注解），再交给浏览器 new Function 执行。
+        // transpileModule 只擦除类型，保持「函数体」形态。
+        const ts = require('typescript') as typeof import('typescript')
+        script = ts.transpileModule(source, {
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+        }).outputText.trim()
+      } else {
+        script = source
+      }
+    } catch (err: any) {
+      console.error(`[business-actions] 读取 scriptFile 失败 ${dir}/${jsName}: ${err?.message || err}`)
+      return null
+    }
+  }
+  if (!script.trim()) return null
+
   const timeout = Number(raw.timeoutMs)
   const retries = Number(raw.retries)
   return {
@@ -76,9 +106,10 @@ function normalize(raw: any, file: string): BusinessAction | null {
     description: typeof raw.description === 'string' ? raw.description : undefined,
     params: normalizeParams(raw.params),
     frame: typeof raw.frame === 'string' && raw.frame ? raw.frame : undefined,
-    script: raw.script,
+    script,
     timeoutMs: Number.isFinite(timeout) && timeout >= 1000 ? Math.min(timeout, 300_000) : 30_000,
     retries: Number.isFinite(retries) ? Math.max(0, Math.min(Math.floor(retries), 3)) : 0,
+    successOnNavigation: raw.successOnNavigation === true,
   }
 }
 
@@ -97,7 +128,7 @@ export function getBusinessActions(): BusinessAction[] {
     for (const file of files) {
       try {
         const doc = parseYaml(readFileSync(resolve(dir, file), 'utf8'))
-        const action = normalize(doc, file)
+        const action = normalize(doc, file, dir)
         if (!action) continue
         byId.set(action.id, action) // data 目录后加载 → 同名覆盖内置
       } catch (err: any) {

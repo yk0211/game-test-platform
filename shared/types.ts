@@ -107,6 +107,8 @@ export interface BusinessAction {
   script: string
   timeoutMs?: number
   retries?: number
+  /** 提交类动作成功后可能触发页面跳转；声明后导航销毁上下文视为成功 */
+  successOnNavigation?: boolean
 }
 
 /** 前端可见的业务动作元数据：绝不包含 script，避免暴露执行入口 */
@@ -194,10 +196,7 @@ export interface CreateRunInput {
   deviceIds: string[]
   /** 每个设备画像开几个独立窗口，默认 1，范围 1–6；单次总实例数不超过 6 */
   instances?: number
-  /**
-   * 批量变量：每个实例一组，按顺序与展开后的实例一一对应。
-   * 也允许只传设备数（自动复制到该设备的每个窗口）或 1 组（所有实例共用）。
-   */
+  /** 批量变量：每台设备一组，元素个数必须等于 deviceIds.length；该设备多窗口时共用同组 */
   variables?: RunVariables[]
 }
 
