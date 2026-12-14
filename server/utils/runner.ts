@@ -4,6 +4,7 @@ import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame, clearFrameCache, frameHash } from './frame-cache'
+import { getHttpCache, isCacheableUrl, isRecentCacheHit, markCacheHit, setHttpCache } from './http-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
 import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers, clearNetLatency, setNetLatency } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
@@ -83,6 +84,26 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     // 网络守卫：包装 WebSocket，使“断线”能关闭已建立的长连接（CDP offline 拦不住存量连接）
     await context.addInitScript({ content: NET_GUARD_SOURCE })
     const page = await context.newPage()
+    // 跨 Context 共享静态资源缓存：多开时同一份 JS/CSS/图片只让第一个窗口下载，
+    // 后续窗口直接从内存命中。动态 API/RSC/带 Set-Cookie 的响应不放进缓存。
+    await context.route('**/*', async (route) => {
+      const req = route.request()
+      if (req.method() !== 'GET' || !isCacheableUrl(req.url())) return route.continue()
+      const hit = getHttpCache(req.url())
+      if (hit) {
+        markCacheHit(req.url())
+        await route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body })
+        return
+      }
+      await route.continue()
+    })
+    page.on('response', (resp) => {
+      const req = resp.request()
+      if (isRecentCacheHit(resp.url())) return
+      if (req.method() !== 'GET' || !isCacheableUrl(resp.url()) || resp.status() !== 200) return
+      const headers = resp.headers()
+      void resp.body().then(body => setHttpCache(resp.url(), resp.status(), headers, body)).catch(() => {})
+    })
     // 业务动作的原生输入通道：页面脚本里 JS 模拟的 input 事件对带格式的 React 表单不可靠，
     // 这里把 fill 交回 Playwright 在 Node 侧用 locator.fill()（走 CDP 真实输入）执行。
     await context.exposeBinding('__gtFill', async (source, selector: string, value: string) => {

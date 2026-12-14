@@ -38,7 +38,7 @@ const fmt = (ts?: number) => ts ? new Date(ts).toLocaleTimeString() : '-'
               <td><span class="badge" :class="d.status">{{ d.status }}</span></td>
               <td class="num">{{ d.fpsP5 ?? '-' }}</td>
               <td>
-                <a v-if="d.videoKey" :href="`/api/artifacts/${d.videoKey}`" target="_blank" rel="noopener">下载录屏</a>
+                <a v-if="d.videoKey" :href="`/api/artifacts/${d.videoKey}#t=0`" target="_blank" rel="noopener">下载录屏</a>
                 <span v-else class="muted">-</span>
               </td>
               <td class="muted">{{ d.error || '-' }}</td>

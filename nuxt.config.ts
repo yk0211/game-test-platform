@@ -41,6 +41,8 @@ export default defineNuxtConfig({
     browserlessEndpoints: process.env.BROWSERLESS_ENDPOINTS
       || 'ws://browserless-1:3000,ws://browserless-2:3000,ws://browserless-3:3000',
     contextsPerChrome: Number(process.env.NUXT_CONTEXTS_PER_CHROME) || 6,
+    // 多开错峰启动间隔（ms）：让先启动的窗口把静态资源填进共享缓存，降低瞬时带宽压力
+    runStaggerMs: 3000,
     browserHealthIntervalMs: Number(process.env.NUXT_BROWSER_HEALTH_INTERVAL_MS) || 10_000,
     browserlessToken: process.env.BROWSERLESS_TOKEN || '',
     s3Endpoint: process.env.S3_ENDPOINT || 'http://rustfs:9000',

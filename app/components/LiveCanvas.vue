@@ -431,10 +431,12 @@ async function finishTest() {
     </div>
     <div class="tile__meta">
       <span>{{ sizeLabel }}</span>
-      <span v-if="actualViewport" :class="{ mismatch }">
-        实测 {{ actualViewport.width }}×{{ actualViewport.height }}@{{ actualViewport.dpr }}x
-      </span>
-      <span v-if="streamNetLatency !== null" :title="netLatencyTitle">延迟 {{ streamNetLatency }}ms</span>
+      <div class="tile__meta-detail">
+        <span v-if="actualViewport" :class="{ mismatch }">
+          实测 {{ actualViewport.width }}×{{ actualViewport.height }}@{{ actualViewport.dpr }}x
+        </span>
+        <span v-if="streamNetLatency !== null" :title="netLatencyTitle">延迟 {{ streamNetLatency }}ms</span>
+      </div>
     </div>
     <div class="tile__stage">
       <div class="tile__screen">
@@ -497,6 +499,13 @@ async function finishTest() {
 </template>
 
 <style scoped>
+/* 紧凑模式：压缩卡片内边距、信息行间距与画面上方留白 */
+.tile { padding: 10px; }
+.tile__head { line-height: 1.2; }
+/* 实测与延迟同列上下对齐：左侧配置尺寸，右侧两行分别显示实测与延迟 */
+.tile__meta { display: grid; grid-template-columns: 1fr auto; align-items: center; column-gap: 8px; row-gap: 0; margin-top: 3px; }
+.tile__meta-detail { display: flex; flex-direction: column; align-items: flex-start; gap: 0; min-width: 0; font-family: var(--font-mono); font-size: 11px; line-height: 1.2; }
+.tile__stage { margin-top: 6px; min-height: 80px; }
 .overlay--empty { padding: 4px 10px; border-radius: 6px; background: color-mix(in oklab, var(--surface) 88%, transparent); }
 /* 键盘直控：聚焦中的画面加一圈提示，避免用户不知道按键发给哪一路 */
 .tile canvas.focused { outline: 2px solid var(--accent, #4f9cf9); outline-offset: -2px; }

@@ -97,6 +97,9 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   const testCase = getCasesForUser(ownerId).find(c => c.id === input.caseId)
   const hasManual = !!testCase && /(^|\n)\s*-\s*manual\b/.test(testCase.yaml)
   const DEVICE_HARD_TIMEOUT = 5 * 60_000
+  // 多开错峰启动：先开的窗口先把静态资源填进共享缓存，后续窗口直接命中，
+  // 同时避免同一瞬间拉起多个 Context 造成带宽/CDP 冲击。0 表示关闭错峰。
+  const staggerMs = Math.max(0, Number((useRuntimeConfig() as any).runStaggerMs ?? 3000))
 
   // 每个设备任务独立跟踪，避免用全局 onIdle() 误判其它并发运行的 run。
   // 关键：超时计时从「任务真正拿到执行槽」起算，排队等待队列的时间不计入。
@@ -106,7 +109,11 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
     const started = new Promise<void>(resolve => { signalStart = resolve })
 
     const task = queue.add(async () => {
-      signalStart() // 拿到执行槽，此刻才开始计时
+      // 错峰期间仍占用队列槽，但硬超时从信号发出后才计时，不把等待算进设备运行时间
+      if (staggerMs > 0 && idx > 0) {
+        await new Promise(resolve => setTimeout(resolve, staggerMs * Math.min(idx, 5)))
+      }
+      signalStart() // 拿到执行槽且错峰结束，此刻才开始计时
       try {
         await executeDeviceRun(run.id, idx, device)
       } catch (err: any) {

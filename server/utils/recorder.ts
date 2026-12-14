@@ -46,6 +46,8 @@ export class FrameRecorder {
       '-f', 'image2pipe', '-vcodec', 'png', '-framerate', String(fps), '-i', 'pipe:0',
       // 无损编码：crf 0 + yuv444p（yuv420p 有色度抽样，不是真无损）
       '-c:v', 'libx264', '-pix_fmt', 'yuv444p', '-preset', 'ultrafast', '-crf', '0',
+      // moov 前置：浏览器打开链接时能边下边播，并从 0 秒开始
+      '-movflags', '+faststart',
       this.outPath,
     ], { stdio: ['pipe', 'ignore', 'pipe'] })
 
@@ -81,7 +83,7 @@ export class FrameRecorder {
     this.capturing = true
     try {
       const shot = await this.cdp.send('Page.captureScreenshot', {
-        format: 'png', fromSurface: true, captureBeyondViewport: false,
+        format: 'png', fromSurface: false, captureBeyondViewport: false,
       }) as { data?: string }
       if (shot.data && !this.finished && stdin.writable) stdin.write(Buffer.from(shot.data, 'base64'))
     } catch { /* 导航瞬间可能失败，下一轮重试 */ }

@@ -59,7 +59,7 @@ defineExpose({ batchRotate, batchBusy })
 
 <style scoped>
 /* 默认 4 列；旋转为横屏后切到 2 列，让画面更大；手机窄屏退回单列 */
-.wall { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.wall { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; align-items: start; }
 .wall--rotated { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 @media (max-width: 900px) { .wall { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>
