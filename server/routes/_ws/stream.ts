@@ -1,9 +1,11 @@
-import type { WsClientMessage, WsServerMessage, RunEvent, DeviceStatus, UserPublic } from '#shared/types'
+import type { WsClientMessage, WsServerMessage, UserPublic } from '#shared/types'
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
-import { getRun } from '../../utils/store'
+import { getRunForUser, getRunInternal } from '../../utils/store'
 import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer, netLatencyTopic, getNetLatency } from '../../utils/bus'
+import type { TopicPayloadMap } from '../../utils/bus'
 import { getConsoleHistory } from '../../utils/console-buffer'
+import { getLastFrame } from '../../utils/frame-cache'
 
 /** WS 握手时解析出的用户，挂在 peer 上，后续所有消息按它做归属校验 */
 function userOf(peer: any): UserPublic | null {
@@ -14,13 +16,12 @@ function userOf(peer: any): UserPublic | null {
 function canAccess(peer: any, runId: string): boolean {
   const user = userOf(peer)
   if (!user) return false
-  const run = getRun(runId, user.role === 'admin' ? undefined : user.id)
-  return !!run
+  return !!getRunForUser(runId, user)
 }
 
 /** 新订阅或重复订阅时补发当前旋转状态，避免前端本地状态与服务端不一致。 */
 function sendRotation(peer: any, runId: string, deviceIdx: number): void {
-  const landscape = !!getRun(runId)?.devices[deviceIdx]?.landscape
+  const landscape = !!getRunInternal(runId)?.devices[deviceIdx]?.landscape
   peer.send(JSON.stringify({ type: 'rotation', runId, deviceIdx, landscape } as WsServerMessage))
 }
 
@@ -154,26 +155,26 @@ export default defineWebSocketHandler({
       const lastNet = getNetLatency(msg.runId, msg.deviceIdx)
       if (lastNet) peer.send(JSON.stringify({ type: 'net_latency', ...lastNet } as WsServerMessage))
       // 2. 事件：JSON
-      on(peer, eventTopic(msg.runId), (payload: { runId: string; deviceIdx: number; event: RunEvent }) => {
+      on(peer, eventTopic(msg.runId), (payload: TopicPayloadMap['event']) => {
         if (payload.deviceIdx !== msg.deviceIdx) return
         peer.send(JSON.stringify({ type: 'event', runId: msg.runId, deviceIdx: msg.deviceIdx, event: payload.event } as WsServerMessage))
       })
       // 3. 状态：JSON
-      on(peer, statusTopic(msg.runId), (payload: { runId: string; status: DeviceStatus }) => {
+      on(peer, statusTopic(msg.runId), (payload: TopicPayloadMap['status']) => {
         peer.send(JSON.stringify({ type: 'status', runId: msg.runId, deviceIdx: msg.deviceIdx, status: payload.status } as WsServerMessage))
       })
       // 3b. 旋转状态：服务端 CDP 旋转成功后广播
-      on(peer, rotationTopic(msg.runId, msg.deviceIdx), (payload: { runId: string; deviceIdx: number; landscape: boolean }) => {
+      on(peer, rotationTopic(msg.runId, msg.deviceIdx), (payload: TopicPayloadMap['rotation']) => {
         peer.send(JSON.stringify({ type: 'rotation', ...payload } as WsServerMessage))
       })
       // 4. 接管执行回执：网络切换成功后更新 UI，失败时保留原状态
-      on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; key?: string; text?: string }) => {
+      on(peer, takeoverResultTopic(msg.runId, msg.deviceIdx), (payload: TopicPayloadMap['takeoverResult']) => {
         peer.send(JSON.stringify({
           type: 'takeover_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
         } as WsServerMessage))
       })
       // 5. 配置命令执行回执
-      on(peer, commandResultTopic(msg.runId, msg.deviceIdx), (payload: { requestId: string; ok: boolean; error?: string; text?: string; details?: string[] }) => {
+      on(peer, commandResultTopic(msg.runId, msg.deviceIdx), (payload: TopicPayloadMap['commandResult']) => {
         peer.send(JSON.stringify({
           type: 'command_result', runId: msg.runId, deviceIdx: msg.deviceIdx, ...payload,
         } as WsServerMessage))
@@ -217,7 +218,7 @@ export default defineWebSocketHandler({
       if (prev.logRunId === msg.runId && prev.logDeviceIdx === msg.deviceIdx) return
       clearLogSubs(peer)
       // 日志订阅只挂事件通道（仅 console 类），不订阅帧、不加画面观看者计数
-      onLog(peer, eventTopic(msg.runId), (payload: { runId: string; deviceIdx: number; event: RunEvent }) => {
+      onLog(peer, eventTopic(msg.runId), (payload: TopicPayloadMap['event']) => {
         if (payload.deviceIdx !== msg.deviceIdx) return
         if (payload.event.type !== 'console') return
         peer.send(JSON.stringify({ type: 'event', runId: msg.runId, deviceIdx: msg.deviceIdx, event: payload.event } as WsServerMessage))
@@ -234,7 +235,7 @@ export default defineWebSocketHandler({
       s.logRunId = msg.runId
       s.logDeviceIdx = msg.deviceIdx
       // 先补历史，再刷新实时流；complete 表示运行是否已结束（结束后不会再有实时日志）
-      const run = getRun(msg.runId)
+      const run = getRunInternal(msg.runId)
       const dr = run?.devices[msg.deviceIdx]
       peer.send(JSON.stringify({
         type: 'console_history', runId: msg.runId, deviceIdx: msg.deviceIdx,

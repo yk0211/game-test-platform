@@ -1,18 +1,20 @@
-import type { BrowserContext, Page, CDPSession } from 'playwright-core'
+import type { Page } from 'playwright-core'
+import type { Session } from './run-session'
 import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
-import { broadcastFrame, clearFrameCache, frameHash } from './frame-cache'
-import { beginHttpCacheFill, getHttpCache, getHttpCachePending, isCacheableUrl, isRecentCacheHit, markCacheHit, setHttpCache, settleHttpCacheFill } from './http-cache'
+import { broadcastFrame, frameHash } from './frame-cache'
+import { installSharedHttpCache } from './http-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
-import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers, clearNetLatency, setNetLatency } from './bus'
-import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
+import { bus, emitTopic, onTopic, offTopic, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, consoleViewerCount, setNetLatency } from './bus'
+import { pushConsole } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { findBusinessAction } from './business-actions'
-import { clearFinishSignals, waitFinish } from './finish-signal'
-import { getGamesForUser, getCasesForUser, getRun, saveRun } from './store'
+import { waitFinish } from './finish-signal'
+import { getGamesForUser, getCasesForUser, getRunInternal, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
+import { RunScope } from './run-scope'
 import type { BusinessAction, DeviceProfile, DeviceRun, RunEvent, RunRecord, RunVariables, WsClientMessage } from '#shared/types'
 
 const cfg = useRuntimeConfig()
@@ -53,22 +55,6 @@ const MAX_FRAME_FPS = Math.max(FRAME_FPS, Number(cfg.maxFrameFps) || 12)
 /** 画面静止时降到该保底帧率，避免突然变化后要等太久才抓到第一帧 */
 const MIN_FRAME_FPS = SPARSE_FPS
 
-interface Session {
-  context: BrowserContext
-  page: Page
-  /** 输入 / 网络 / 视口控制用 */
-  cdp: CDPSession
-  /** 截图专用会话：captureScreenshot 编码慢，独立出去避免与输入共用 CDP 队列造成点击延迟 */
-  captureCdp: CDPSession
-  /** 录屏专用会话：独立抓 PNG 无损帧，不与实时帧流互相占用 CDP 队列 */
-  recordCdp: CDPSession
-  endpoint: string
-  /** 只归还 Context；Chrome 实例由池拥有，任务不得关闭 */
-  release: () => Promise<void>
-  /** 所属 Chrome 实例失效时通知任务 */
-  onFatal: (listener: (reason: string) => void) => () => void
-}
-
 /** 从 Chrome 池租用一个隔离 Context，并按设备画像做模拟。 */
 async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Promise<Session> {
   const lease = await acquireBrowserContext({
@@ -84,52 +70,9 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     // 网络守卫：包装 WebSocket，使“断线”能关闭已建立的长连接（CDP offline 拦不住存量连接）
     await context.addInitScript({ content: NET_GUARD_SOURCE })
     const page = await context.newPage()
-    // 跨 Context 共享静态资源缓存：多开时同一份 JS/CSS/图片只让第一个窗口下载，
-    // 后续窗口直接从内存命中。动态 API/RSC/带 Set-Cookie 的响应不放进缓存。
-    await context.route('**/*', async (route) => {
-      const req = route.request()
-      const url = req.url()
-      if (req.method() !== 'GET' || !isCacheableUrl(url)) return route.continue()
-      const hit = getHttpCache(url)
-      if (hit) {
-        markCacheHit(url)
-        await route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body })
-        return
-      }
-      // 同 URL 只允许一次真实下载：其余请求等待同一份结果，避免重复下载时被
-      // 中断的半截响应覆盖缓存，保证所有窗口拿到的都是同一个完整文件。
-      const pending = getHttpCachePending(url)
-      if (pending) {
-        const entry = await pending
-        if (entry) {
-          markCacheHit(url)
-          await route.fulfill({ status: entry.status, headers: entry.headers, body: entry.body })
-          return
-        }
-      } else {
-        beginHttpCacheFill(url)
-      }
-      try {
-        await route.continue()
-      } catch (err) {
-        settleHttpCacheFill(url)
-        throw err
-      }
-    })
-    page.on('response', (resp) => {
-      const req = resp.request()
-      const url = resp.url()
-      // 无论是否入缓存，都要结束同 URL 的在途等待，避免后续请求一直挂住
-      if (isRecentCacheHit(url) || req.method() !== 'GET' || !isCacheableUrl(url) || resp.status() !== 200) {
-        settleHttpCacheFill(url)
-        return
-      }
-      const headers = resp.headers()
-      void resp.body()
-        .then(body => settleHttpCacheFill(url, setHttpCache(url, resp.status(), headers, body)))
-        .catch(() => settleHttpCacheFill(url))
-    })
-    page.on('requestfailed', req => settleHttpCacheFill(req.url()))
+    // 跨 Context 共享静态资源缓存：安装后本 Context 的静态 GET 由缓存统一接管，
+    // 缓存的命中/去重/完整性校验/淘汰等细节全部封装在 installSharedHttpCache 内。
+    await installSharedHttpCache(context)
     // 业务动作的原生输入通道：页面脚本里 JS 模拟的 input 事件对带格式的 React 表单不可靠，
     // 这里把 fill 交回 Playwright 在 Node 侧用 locator.fill()（走 CDP 真实输入）执行。
     await context.exposeBinding('__gtFill', async (source, selector: string, value: string) => {
@@ -592,7 +535,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     if (dr) {
       dr.landscape = landscape
       saveRun(run)
-      bus.emit(rotationTopic(run.id, deviceIdx), { runId: run.id, deviceIdx, landscape })
+      emitTopic<'rotation'>(rotationTopic(run.id, deviceIdx), { runId: run.id, deviceIdx, landscape })
     }
     // iframe 内的游戏也要收到 resize/orientationchange；单个 frame 失效不影响整次旋转。
     await Promise.allSettled(session.page.frames().map(frame => frame.evaluate(() => {
@@ -895,7 +838,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
       })
     }
   }
-  bus.on(topic, handler as any)
+  onTopic<'takeover'>(topic, handler)
 
   /** 配置命令按钮：客户端只传 commandId，表达式从服务端配置取，防止任意 JS 注入 */
   const cmdTopic = commandTopic(run.id, deviceIdx)
@@ -908,11 +851,11 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     }
     void runConfiguredCommand(run, session, deviceIdx, cmd, msg.requestId)
   }
-  bus.on(cmdTopic, cmdHandler as any)
+  onTopic<'command'>(cmdTopic, cmdHandler)
 
   return () => {
-    bus.off(topic, handler as any)
-    bus.off(cmdTopic, cmdHandler as any)
+    offTopic<'takeover'>(topic, handler)
+    offTopic<'command'>(cmdTopic, cmdHandler)
     session.page.off('framenavigated', onNavigate)
     stopWeakGlitch()
     if (moveTimer) { clearTimeout(moveTimer); moveTimer = null }
@@ -1227,7 +1170,6 @@ async function runStep(
   dr: DeviceRun,
   deviceIdx: number,
   session: Session,
-  recorder: FrameRecorder,
   hasTouch: boolean,
   ctx: StepContext,
 ) {
@@ -1244,13 +1186,11 @@ async function runStep(
       const mode = explicitMode || (expression ? 'expression' : (ctx.game.engine === 'other' ? 'dom' : 'cocos'))
       const timeout = parseDuration(typeof arg === 'string' ? undefined : arg?.timeout, ctx.defaultTimeout)
       const start = Date.now()
-      let lastProbe = ''
       while (Date.now() - start < timeout) {
         if (await probeReady(page, mode, expression)) {
           emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'ready', text: `页面就绪（mode=${mode}）` })
           return
         }
-        lastProbe = mode
         await sleep(300)
       }
       throw new Error(`waitReady 超时（${timeout}ms，mode=${mode}）：请检查引擎配置/就绪条件，页面可能非 Cocos`)
@@ -1432,7 +1372,7 @@ export async function executeDeviceRun(
   deviceIdx: number,
   device: DeviceProfile,
 ): Promise<void> {
-  const run = getRun(runId)
+  const run = getRunInternal(runId)
   if (!run) return
   const dr = run.devices[deviceIdx]
   if (!dr) return
@@ -1448,28 +1388,30 @@ export async function executeDeviceRun(
   dr.category = device.category
   dr.viewport = { ...device.descriptor.viewport }
   dr.deviceScaleFactor = effDpr(device)
-  bus.emit(statusTopic(runId), { runId, deviceIdx, status: 'running' })
+  emitTopic<'status'>(statusTopic(runId), { runId, deviceIdx, status: 'running' })
   saveRun(run)
 
+  const scope = new RunScope({ runId, deviceIdx, dr })
+  scope.onDispose(() => {
+    inputActivity.delete(inputKey(runId, deviceIdx))
+    inputFrameKickers.delete(inputKey(runId, deviceIdx))
+    clearFocusedFrame(inputKey(runId, deviceIdx))
+  })
   let session: Session | null = null
   let recorder: FrameRecorder | null = null
-  let detachTakeover: (() => void) | null = null
-  let detachFatal: (() => void) | null = null
   let frameTimer: ReturnType<typeof setInterval> | null = null
   let idleTimer: ReturnType<typeof setTimeout> | null = null
-  let netTimer: ReturnType<typeof setInterval> | null = null
   /** 实时帧降采样 clip；无观看者/横屏时不用，静态截图始终全 DPR */
   let frameClip: { x: number; y: number; width: number; height: number; scale: number } | undefined
-  let onViewers: ((p: { runId: string; deviceIdx: number; count: number }) => void) | null = null
 
   try {
     const game = getGamesForUser(run.ownerId).find(g => g.id === run.gameId)
     const testCase = getCasesForUser(run.ownerId).find(c => c.id === run.caseId)
     if (!game || !testCase) throw new Error('游戏或用例不存在')
 
-    session = await openSession(device, deviceIdx, runId)
+    session = scope.useSession(await openSession(device, deviceIdx, runId))
     recorder = new FrameRecorder(runId, deviceIdx, (e) => emitEvent(run, dr, deviceIdx, e), !!cfg.recordingEnabled, session.recordCdp, FRAME_FPS)
-    detachTakeover = attachTakeover(run, session, deviceIdx, device)
+    scope.onDispose(attachTakeover(run, session, deviceIdx, device))
 
     // 唯一帧源：Page.captureScreenshot。screencast 只有 1x CSS 帧，拿不到真 3x 物理像素；
     // captureScreenshot 按 surface 的 DPR 出图。代价是每张都要全 surface copy + 编码，
@@ -1506,7 +1448,7 @@ export async function executeDeviceRun(
       })
       console.error(`[frame] 会话已关闭 run=${runId} idx=${deviceIdx}: ${reason}`)
     }
-    detachFatal = session.onFatal(reason => markDead(reason))
+    scope.onDispose(session.onFatal(reason => markDead(reason)))
     session.context.on('close', () => markDead('页面上下文关闭'))
     session.page.on('close', () => markDead('页面关闭'))
 
@@ -1517,7 +1459,7 @@ export async function executeDeviceRun(
     const scheduleFrame = () => {
       if (frameTimer || sessionDead || frameMode === 'paused') return
       const delay = Math.max(1000 / currentFps, captureMs * 1.2)
-      frameTimer = setTimeout(grabFrame, delay)
+      frameTimer = scope.trackTimer(setTimeout(grabFrame, delay))
     }
 
     /**
@@ -1529,7 +1471,7 @@ export async function executeDeviceRun(
       currentFps = Math.max(currentFps, FRAME_FPS)
       sameFrames = 0
       stopFrameTimer()
-      frameTimer = setTimeout(grabFrame, KEY_QUIET_MS + 20)
+      frameTimer = scope.trackTimer(setTimeout(grabFrame, KEY_QUIET_MS + 20))
     })
 
     /**
@@ -1615,10 +1557,10 @@ export async function executeDeviceRun(
     const scheduleIdle = () => {
       if (idleTimer) clearTimeout(idleTimer)
       if (viewers > 0 || frameMode === 'paused') return
-      idleTimer = setTimeout(() => {
+      idleTimer = scope.trackTimer(setTimeout(() => {
         idleTimer = null
         void applyFrameMode()
-      }, IDLE_GRACE_MS)
+      }, IDLE_GRACE_MS))
     }
     const handleViewers = (p: { runId: string; deviceIdx: number; count: number }) => {
       viewers = p.count
@@ -1626,8 +1568,7 @@ export async function executeDeviceRun(
       if (p.count === 0) { scheduleIdle(); return }
       void applyFrameMode()
     }
-    onViewers = handleViewers
-    bus.on(viewerTopic(runId, deviceIdx), handleViewers)
+    scope.subscribe<'viewer'>(viewerTopic(runId, deviceIdx), handleViewers)
 
     scheduleFrame()
     if (viewers === 0) scheduleIdle()
@@ -1692,14 +1633,14 @@ export async function executeDeviceRun(
     // 每 5s 被动采样一次网络延迟：只走 WS 内存通道，不写 RunRecord/磁盘
     let samplingNet = false
     const activeSession = session! // 此处 session 已创建；捕获非空引用供定时器闭包使用
-    netTimer = setInterval(async () => {
+    scope.trackTimer(setInterval(async () => {
       if (samplingNet || sessionDead || dr.status !== 'running') return
       samplingNet = true
       try {
         const s = await sampleNetLatency(activeSession.page)
         setNetLatency(runId, deviceIdx, s.ms, s.source)
       } finally { samplingNet = false }
-    }, 5000)
+    }, 5000))
 
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
     const ctx: StepContext = {
@@ -1708,7 +1649,7 @@ export async function executeDeviceRun(
       defaultTimeout: parseDuration(doc.timeout, 60_000),
     }
     for (const step of doc.steps || []) {
-      await runStep(step, run, dr, deviceIdx, session, recorder, device.descriptor.hasTouch, ctx)
+      await runStep(step, run, dr, deviceIdx, session, device.descriptor.hasTouch, ctx)
     }
 
     const videoKey = await recorder.finish(artifactKey(runId, deviceIdx, 'video.mp4'))
@@ -1721,35 +1662,9 @@ export async function executeDeviceRun(
     emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'error', type: 'run_error', text: dr.error || '未知错误' })
     recorder?.abort()
   } finally {
-    clearFinishSignals(runId, deviceIdx)
-    clearNetLatency(runId, deviceIdx)
-    if (netTimer) { clearInterval(netTimer); netTimer = null }
-    if (dr.status === 'failed') {
-      // 失败窗口的末帧常是 about:blank 白屏，清掉以免订阅时永久回放白帧
-      clearFrameCache(runId, deviceIdx)
-    }
-    if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
-    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null }
-    if (onViewers) { bus.off(viewerTopic(runId, deviceIdx), onViewers); onViewers = null }
-    clearViewers(runId, deviceIdx)
-    inputActivity.delete(inputKey(runId, deviceIdx))
-    inputFrameKickers.delete(inputKey(runId, deviceIdx))
-    clearFocusedFrame(inputKey(runId, deviceIdx))
-    try {
-      const logs = takeConsoleAll(runId, deviceIdx)
-      if (logs.length) {
-        const key = artifactKey(runId, deviceIdx, 'console.jsonl')
-        await putObject(key, toJsonl(logs), 'application/x-ndjson')
-        dr.consoleLogKey = key
-      }
-    } catch { /* 日志落盘失败不影响运行结果 */ }
-    clearConsole(runId, deviceIdx)
-    clearConsoleViewers(runId, deviceIdx)
-    detachTakeover?.()
-    detachFatal?.()
-    await session?.release()
+    await scope.dispose()
     dr.finishedAt = Date.now()
-    bus.emit(statusTopic(runId), { runId, deviceIdx, status: dr.status })
+    emitTopic<'status'>(statusTopic(runId), { runId, deviceIdx, status: dr.status })
     saveRun(run)
   }
 }

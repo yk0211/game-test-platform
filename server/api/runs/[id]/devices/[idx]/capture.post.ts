@@ -18,7 +18,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: '参数错误：需要 kind=screenshot|video' })
   }
 
-  const run = getRun(id, user.role === 'admin' ? undefined : user.id)
+  const run = getRunForUser(id, user)
   const dr = run?.devices[idx]
   if (!run || !dr) throw createError({ statusCode: 404, statusMessage: '运行或设备不存在' })
 

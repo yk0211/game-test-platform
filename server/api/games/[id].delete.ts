@@ -16,7 +16,7 @@ export default defineEventHandler(async (event) => {
   if (remainCases.length !== cases.length) saveCases(remainCases)
 
   // 运行记录：只删当前账号名下、使用该游戏的
-  for (const run of listRuns(user.id)) {
+  for (const run of listRunsOfOwner(user.id)) {
     if (run.gameId === id) deleteRun(run.id, user.id)
   }
 

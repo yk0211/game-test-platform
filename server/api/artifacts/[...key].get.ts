@@ -6,7 +6,7 @@
  * 改为 web 进程代理：浏览器只访问 web 的 :3000，RustFS 内网地址仅服务端可见。
  */
 import { requireUser } from '../../utils/auth'
-import { getRun } from '../../utils/store'
+import { getRunForUser } from '../../utils/store'
 
 export default defineEventHandler(async (event) => {
   const user = requireUser(event)
@@ -19,7 +19,7 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 403, statusMessage: '禁止访问该路径' })
   }
   // 校验 runId 归属：成员只能读自己的产物，admin 可读全部
-  const run = getRun(parts[1], user.role === 'admin' ? undefined : user.id)
+  const run = getRunForUser(parts[1], user)
   if (!run) throw createError({ statusCode: 403, statusMessage: '禁止访问该产物' })
 
   try {

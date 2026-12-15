@@ -1,12 +1,17 @@
+import type { BrowserContext } from 'playwright-core'
+
 /**
  * 跨 Context 共享的静态资源内存缓存。
  *
  * Browserless 里每个 Playwright Context 都是隔离的，HTTP 缓存不共享；多开时同一份
  * JS/CSS/图片会被每个窗口重复下载。这里只缓存明确可缓存的静态 GET 资源，
  * 动态 API / RSC 数据 / 带 Set-Cookie 的响应一律放行，避免串号或拿到过期业务数据。
+ *
+ * 接口只有一个动作：installSharedHttpCache(context)。调用方不需要知道缓存命中、
+ * 在途去重、完整性校验、TTL、淘汰、写回防护中的任何一件事——这些都是实现细节。
  */
 
-export interface CacheEntry {
+interface CacheEntry {
   status: number
   headers: Record<string, string>
   body: Buffer
@@ -17,26 +22,42 @@ const g = globalThis as typeof globalThis & { __gameTestHttpCache?: Map<string, 
 if (!g.__gameTestHttpCache) g.__gameTestHttpCache = new Map()
 const cache = g.__gameTestHttpCache!
 
-/**
- * 同 URL 的在途下载：多开时若多个 Context 同时发现缓存未命中，只允许一个真正走网络，
- * 其余等待同一份结果。避免重复下载，更关键是防止被中断的半截响应覆盖缓存
- * （这是“缓存文件不完整”的主要来源）。
- */
+const TTL_MS = 30 * 60_000
+const MAX_BYTES = 64 * 1024 * 1024
+const MAX_ENTRY_BYTES = 2 * 1024 * 1024
+
+const SKIP_HEADERS = new Set([
+  'content-encoding', 'content-length', 'transfer-encoding', 'connection',
+  'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
+  'upgrade', 'set-cookie',
+])
+
+const STATIC_PATH = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|mp3|m4a|mp4)(?:\?|$)|\/_next\/static\/|\/assets\//i
+
+function isCacheableUrl(url: string): boolean {
+  try {
+    const u = new URL(url)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    return STATIC_PATH.test(u.pathname + u.search)
+  } catch {
+    return false
+  }
+}
+
+/** 同 URL 的在途下载：只允许一个真实请求，其余等待同一份结果，防止半截响应覆盖缓存 */
 interface PendingFill {
   promise: Promise<CacheEntry | undefined>
   settle: (entry?: CacheEntry) => void
 }
 const pendingFills = new Map<string, PendingFill>()
-/** 兜底超时：事件缺失时也不能让后续请求永久挂住 */
+/** 兜底超时：request/response 事件缺失时也不能让后续请求永久挂住 */
 const FILL_TIMEOUT_MS = 60_000
 
-/** 缓存未命中时，若同 URL 正在下载，返回其结果的等待 Promise */
-export function getHttpCachePending(url: string): Promise<CacheEntry | undefined> | undefined {
+function getPending(url: string): Promise<CacheEntry | undefined> | undefined {
   return pendingFills.get(url)?.promise
 }
 
-/** 开启一次真实下载；同 URL 已有在途下载时不要重复调用 */
-export function beginHttpCacheFill(url: string): void {
+function beginFill(url: string): void {
   if (pendingFills.has(url)) return
   let resolveFill!: (entry?: CacheEntry) => void
   const promise = new Promise<CacheEntry | undefined>(resolve => { resolveFill = resolve })
@@ -53,35 +74,13 @@ export function beginHttpCacheFill(url: string): void {
   timer = setTimeout(() => fill.settle(undefined), FILL_TIMEOUT_MS)
 }
 
-/** 下载结束（成功 / 失败 / 放弃）时唤醒所有等待者 */
-export function settleHttpCacheFill(url: string, entry?: CacheEntry): void {
+/** 下载结束（成功 / 失败 / 放弃）时唤醒所有等待者；任何分支都必须调用，否则等满 60s */
+function settleFill(url: string, entry?: CacheEntry): void {
   pendingFills.get(url)?.settle(entry)
 }
 
-const TTL_MS = 30 * 60_000
-const MAX_BYTES = 64 * 1024 * 1024
-const MAX_ENTRY_BYTES = 2 * 1024 * 1024
-
-const SKIP_HEADERS = new Set([
-  'content-encoding', 'content-length', 'transfer-encoding', 'connection',
-  'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer',
-  'upgrade', 'set-cookie',
-])
-
-const STATIC_PATH = /\.(?:js|mjs|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|otf|mp3|m4a|mp4)(?:\?|$)|\/_next\/static\/|\/assets\//i
-
-export function isCacheableUrl(url: string): boolean {
-  try {
-    const u = new URL(url)
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-    return STATIC_PATH.test(u.pathname + u.search)
-  } catch {
-    return false
-  }
-}
-
 /** 命中且未过期的缓存；不命中返回 undefined */
-export function getHttpCache(url: string): CacheEntry | undefined {
+function getEntry(url: string): CacheEntry | undefined {
   const entry = cache.get(url)
   if (!entry) return undefined
   if (Date.now() - entry.at > TTL_MS) {
@@ -93,19 +92,17 @@ export function getHttpCache(url: string): CacheEntry | undefined {
 
 /**
  * 写入缓存并按总字节数淘汰最旧条目，保证内存有界。
- * 只接收完整响应；不完整（被中断/截断）的 body 一律拒绝入缓存。
- * @returns 实际写入的条目；被拒绝时返回 undefined
+ * 只接收完整响应；被中断/截断的 body 一律拒绝入缓存。
  */
-export function setHttpCache(url: string, status: number, headers: Record<string, string>, body: Buffer): CacheEntry | undefined {
+function store(url: string, status: number, headers: Record<string, string>, body: Buffer): CacheEntry | undefined {
   if (!body.length || body.length > MAX_ENTRY_BYTES) return undefined
   const cc = headers['cache-control'] || headers['Cache-Control'] || ''
   if (/no-store|private|max-age=0/i.test(cc)) return undefined
   const vary = headers['vary'] || headers['Vary'] || ''
   if (/\b(cookie|authorization|origin)\b/i.test(vary)) return undefined
 
-  // Playwright 的 body() 返回浏览器解压后的字节，因此只有在原始响应没有
-  // content-encoding 时，长度才应与 content-length 严格相等。响应被中断时
-  // body() 可能只拿到前半截，长度校验能挡住这类不完整文件进入共享缓存。
+  // Playwright 的 body() 返回浏览器解压后的字节，只有原始响应没有 content-encoding 时
+  // 长度才应与 content-length 相等。不相等说明响应被截断，不能写进共享缓存。
   const encoding = headers['content-encoding'] || headers['Content-Encoding'] || ''
   const declaredLength = headers['content-length'] ?? headers['Content-Length']
   if (!encoding && declaredLength !== undefined) {
@@ -138,24 +135,79 @@ export function setHttpCache(url: string, status: number, headers: Record<string
 
 /** 标记刚从缓存 fulfill 的 URL，避免响应事件把同一份 body 反复写回缓存 */
 const recentHits = new Map<string, number>()
-export function markCacheHit(url: string): void {
+function markHit(url: string): void {
   recentHits.set(url, Date.now())
   if (recentHits.size > 500) {
     const cutoff = Date.now() - 10_000
     for (const [key, at] of recentHits) if (at < cutoff) recentHits.delete(key)
   }
 }
-export function isRecentCacheHit(url: string): boolean {
+function isRecentHit(url: string): boolean {
   const at = recentHits.get(url)
   if (!at) return false
   if (Date.now() - at > 10_000) { recentHits.delete(url); return false }
   return true
 }
 
+/**
+ * 在一个 Context 上安装共享静态缓存。唯一的对外接口。
+ *
+ * 顺序不变量全部封装在这里：先标记再 fulfill（否则响应事件会回写）、先 store 再
+ * settle(entry)（否则等待者看不到新条目）、所有网络分支都 settle（否则等满超时）。
+ * 调用方看不到 CacheEntry、pending、recentHits，也看不到任何一张 Map。
+ */
+export async function installSharedHttpCache(context: BrowserContext): Promise<void> {
+  await context.route('**/*', async (route) => {
+    const req = route.request()
+    const url = req.url()
+    if (req.method() !== 'GET' || !isCacheableUrl(url)) return route.continue()
+
+    const hit = getEntry(url)
+    if (hit) {
+      markHit(url)
+      await route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body })
+      return
+    }
+
+    const pending = getPending(url)
+    if (pending) {
+      const entry = await pending
+      if (entry) {
+        markHit(url)
+        await route.fulfill({ status: entry.status, headers: entry.headers, body: entry.body })
+        return
+      }
+    } else {
+      beginFill(url)
+    }
+    try {
+      await route.continue()
+    } catch (err) {
+      settleFill(url)
+      throw err
+    }
+  })
+
+  context.on('response', (resp) => {
+    const req = resp.request()
+    const url = resp.url()
+    if (isRecentHit(url) || req.method() !== 'GET' || !isCacheableUrl(url) || resp.status() !== 200) {
+      settleFill(url)
+      return
+    }
+    const headers = resp.headers()
+    void resp.body()
+      .then(body => settleFill(url, store(url, resp.status(), headers, body)))
+      .catch(() => settleFill(url))
+  })
+
+  context.on('requestfailed', req => settleFill(req.url()))
+}
+
 export function clearHttpCache(): void {
   cache.clear()
   recentHits.clear()
-  for (const url of [...pendingFills.keys()]) settleHttpCacheFill(url)
+  for (const url of [...pendingFills.keys()]) settleFill(url)
 }
 
 export function httpCacheStats() {

@@ -1,6 +1,6 @@
 import PQueue from 'p-queue'
 import { browserPoolCapacity } from './browser-pool'
-import { getRun, saveRun, newId, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
+import { getRunInternal, saveRun, newId, getGamesForUser, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
 import { executeDeviceRun } from './runner'
 import { clearFinishSignals } from './finish-signal'
 import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun, type RunVariables } from '#shared/types'
@@ -8,8 +8,42 @@ import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_
 /**
  * 内存队列：并发上限 = 3 个 Chrome × 6 Context = 18。
  * 用 p-queue 而非 BullMQ，代价是进程重启后 queued/running 任务丢失（由 startup 插件标记 interrupted）。
+ * 队列是内部实现：唯一准入点是 submitRun，外部不得绕过校验直接 add 任务。
  */
-export const queue = new PQueue({ concurrency: Math.max(1, browserPoolCapacity()) })
+const queue = new PQueue({ concurrency: Math.max(1, browserPoolCapacity()) })
+
+/** 带 HTTP 状态码的准入错误：API 层只做 transport，状态码由规则决定 */
+export class RunInputError extends Error {
+  constructor(message: string, readonly statusCode: 400 | 404 = 400) {
+    super(message)
+  }
+}
+
+function ensure(cond: unknown, message: string, statusCode: 400 | 404 = 400): asserts cond {
+  if (!cond) throw new RunInputError(message, statusCode)
+}
+
+/**
+ * 创建运行的全部准入规则：请求体形状、归属、变量格式、配额。
+ * 深化的 seam——API 不再自行校验，新入口也无法绕过。
+ */
+function validateCreateRunInput(input: CreateRunInput, ownerId: string) {
+  ensure(input.gameId && input.caseId && input.deviceIds?.length, 'gameId、caseId、deviceIds 必填')
+  ensure(getGamesForUser(ownerId).some(g => g.id === input.gameId), '游戏不存在', 404)
+  ensure(getCasesForUser(ownerId).some(c => c.id === input.caseId && c.gameId === input.gameId), '用例不存在', 404)
+
+  if (input.variables !== undefined) {
+    ensure(Array.isArray(input.variables) && input.variables.length <= 100, 'variables 最多 100 组')
+    for (const row of input.variables) {
+      ensure(row && typeof row === 'object' && !Array.isArray(row), '每组变量必须是对象')
+      for (const [k, v] of Object.entries(row)) {
+        ensure(/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && k !== '__proto__' && k !== 'constructor', `非法变量名：${k}`)
+        ensure(v === null || ['string', 'number', 'boolean'].includes(typeof v), `变量 ${k} 只支持字符串/数字/布尔/null`)
+        ensure(typeof v !== 'string' || v.length <= 4000, `变量 ${k} 过长`)
+      }
+    }
+  }
+}
 
 /** 每个设备画像展开的窗口数：默认 1，范围 1–6 */
 function resolveInstances(raw: number | undefined): number {
@@ -39,6 +73,7 @@ function alignVariables(
 
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
 export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
+  validateCreateRunInput(input, ownerId)
   // 只从当前账号自己的设备预设里选，防止跨账号引用设备 ID
   const devices = getDevicesForUser(ownerId)
   const selected = input.deviceIds
@@ -118,7 +153,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
         await executeDeviceRun(run.id, idx, device)
       } catch (err: any) {
         // executeDeviceRun 内部已捕获大部分异常，这里兜底队列层异常
-        const latest = getRun(run.id)
+        const latest = getRunInternal(run.id)
         const dr = latest?.devices[idx]
         if (!latest || !dr) return
         dr.status = 'failed'
@@ -138,7 +173,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
           task,
           new Promise<void>((resolve) => {
             timer = setTimeout(() => {
-              const latest = getRun(run.id)
+              const latest = getRunInternal(run.id)
               const dr = latest?.devices[idx]
               if (dr && (dr.status === 'running' || dr.status === 'pending')) {
                 dr.status = 'failed'
@@ -160,7 +195,7 @@ export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
 
   // 本 run 的所有子任务结束后才汇总状态（用 guarded，超时任务也会被计入）
   void Promise.allSettled(guarded).then(() => {
-    const latest = getRun(run.id)
+    const latest = getRunInternal(run.id)
     if (!latest || latest.status === 'interrupted') return
     // 汇总时把仍非终态的设备统一标 failed（覆盖竞态遗漏）
     for (const d of latest.devices) {

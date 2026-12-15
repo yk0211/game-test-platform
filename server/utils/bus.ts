@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import type { RunEvent, DeviceStatus, WsClientMessage } from '#shared/types'
 
 /**
  * 进程内事件总线。既然 Runner 与 WS Hub 在同一进程，
@@ -40,6 +41,19 @@ export const viewerTopic = (runId: string, deviceIdx: number) => `viewers:${runI
 export const consoleViewerTopic = (runId: string, deviceIdx: number) => `console-viewers:${runId}:${deviceIdx}`
 /** 网络延迟采样通道：net-latency:<runId>:<deviceIdx>（定时采样，不写 RunRecord） */
 export const netLatencyTopic = (runId: string, deviceIdx: number) => `net-latency:${runId}:${deviceIdx}`
+
+/** 各 topic 的 payload interface：emit 与 on 两侧共享同一份形状，不再靠注释约定 */
+export interface TopicPayloadMap {
+  event: { runId: string; deviceIdx: number; event: RunEvent }
+  status: { runId: string; deviceIdx: number; status: DeviceStatus }
+  rotation: { runId: string; deviceIdx: number; landscape: boolean }
+  takeover: WsClientMessage
+  takeoverResult: { requestId: string; ok: boolean; key?: string; text?: string; error?: string }
+  command: WsClientMessage
+  commandResult: { requestId: string; ok: boolean; text?: string; error?: string; details?: string[] }
+  viewer: { runId: string; deviceIdx: number; count: number }
+  finish: void
+}
 
 export interface NetLatencySample {
   /** 中位数 RTT（ms）；无可用样本为 null */
@@ -123,6 +137,22 @@ export function removeViewer(runId: string, deviceIdx: number): number {
 /** 设备运行结束时清理残留计数，防止 peer 未正常 close 造成长期泄漏 */
 export function clearViewers(runId: string, deviceIdx: number): void {
   viewerCounts.delete(viewerKey(runId, deviceIdx))
+}
+
+/**
+ * typed 事件通道：把 topic 字符串与 payload 类型绑在一起。
+ * 调用方不再手写 payload 形状、不再用 `handler as any` 绕过 EventEmitter 的宽签名。
+ */
+export function emitTopic<K extends keyof TopicPayloadMap>(topic: string, payload: TopicPayloadMap[K]): void {
+  bus.emit(topic, payload)
+}
+
+export function onTopic<K extends keyof TopicPayloadMap>(topic: string, handler: (payload: TopicPayloadMap[K]) => void): void {
+  bus.on(topic, handler)
+}
+
+export function offTopic<K extends keyof TopicPayloadMap>(topic: string, handler: (payload: TopicPayloadMap[K]) => void): void {
+  bus.off(topic, handler)
 }
 
 /** console 日志查看者计数：与画面观看者分开，日志页不必开实时帧流也能触发日志采集 */

@@ -5,7 +5,7 @@
  * 走 HTTP 直达同一 Nitro 进程的全局 bus，与单设备「结束」的兜底通道一致，
  * 不受前端 WebSocket 连接状态影响。
  */
-import { getRun } from '../../../utils/store'
+import { getRunForUser } from '../../../utils/store'
 import { publishFinish } from '../../../utils/finish-signal'
 import { requireUser } from '../../../utils/auth'
 
@@ -15,7 +15,7 @@ export default defineEventHandler((event) => {
   if (!id) {
     throw createError({ statusCode: 400, statusMessage: '缺少运行 ID' })
   }
-  const run = getRun(id, user.role === 'admin' ? undefined : user.id)
+  const run = getRunForUser(id, user)
   if (!run) {
     throw createError({ statusCode: 404, statusMessage: '运行不存在' })
   }
