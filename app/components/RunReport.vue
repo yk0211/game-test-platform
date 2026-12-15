@@ -24,7 +24,7 @@ const fmt = (ts?: number) => ts ? new Date(ts).toLocaleTimeString() : '-'
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>设备</th><th>视口 / DPR</th><th>状态</th><th>FPS p5</th><th>录屏</th><th>错误</th></tr>
+            <tr><th>设备</th><th>视口 / DPR</th><th>状态</th><th>录屏</th><th>错误</th></tr>
           </thead>
           <tbody>
             <tr v-for="(d, i) in run.devices" :key="i">
@@ -36,7 +36,6 @@ const fmt = (ts?: number) => ts ? new Date(ts).toLocaleTimeString() : '-'
                 </div>
               </td>
               <td><span class="badge" :class="d.status">{{ d.status }}</span></td>
-              <td class="num">{{ d.fpsP5 ?? '-' }}</td>
               <td>
                 <a v-if="d.videoKey" :href="`/api/artifacts/${d.videoKey}#t=0`" target="_blank" rel="noopener">下载录屏</a>
                 <span v-else class="muted">-</span>

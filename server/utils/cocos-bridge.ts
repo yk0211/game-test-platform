@@ -1,7 +1,7 @@
 /**
  * Cocos Bridge 注入脚本源码（以字符串的形式随 context.addInitScript 注入）。
  * 职责：在页面暴露 window.__GAME_TEST__，提供引擎就绪检测、节点树读取、
- * 节点→屏幕坐标换算与 FPS 采样。兼容 Cocos 2.x 与 3.x。
+ * 节点→屏幕坐标换算。兼容 Cocos 2.x 与 3.x。
  *
  * 生产包若不暴露 cc，需要测试包挂 window.__GAME_TEST__ 或走纯视觉模式。
  */
@@ -111,28 +111,6 @@ export const COCOS_BRIDGE_SOURCE = /* js */ `
     }
     return null
   }
-
-  // FPS 采样：自挂 rAF 计数器，输出最近 N 次采样
-  // 注意：这里必须显式加分号，且 IIFE 前置分号。否则 "api.fps = []" 与下一行
-  // "(function...)" 会被 ASI 解析为 "api.fps = [](function...)()"，抛出
-  // "[] is not a function"，导致整个 IIFE 中断、window.__GAME_TEST__ 无法挂载。
-  api.fps = [];
-  ;(function loop() {
-    var last = performance.now()
-    var frames = 0
-    function tick() {
-      frames++
-      var now = performance.now()
-      if (now - last >= 1000) {
-        api.fps.push(Math.round((frames * 1000) / (now - last)))
-        if (api.fps.length > 120) api.fps.shift()
-        frames = 0
-        last = now
-      }
-      requestAnimationFrame(tick)
-    }
-    requestAnimationFrame(tick)
-  })()
 
   window.__GAME_TEST__ = api
 })();

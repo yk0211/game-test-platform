@@ -153,7 +153,6 @@ export interface DeviceRun {
   actualViewport?: { width: number; height: number; dpr: number }
   /** 当前是否为横屏；由服务端 CDP 旋转后持久化，设备墙据此渲染 */
   landscape?: boolean
-  fpsP5?: number
   videoKey?: string
   /** 完整 console 日志产物 key（JSONL，落盘 RustFS）；无人观看期间不采集，故可能不存在 */
   consoleLogKey?: string

@@ -161,7 +161,6 @@ steps:
   - wait: 2s
   # 阶段三：进入后是 Cocos3，等引擎就绪（自动遍历所有 iframe）
   - waitReady: { mode: cocos, timeout: 180s }
-  - collectPerf: { duration: 10s }
   # 截图 / 录屏请在设备墙点按钮，不由 DSL 自动截图
 ```
 
@@ -175,9 +174,6 @@ steps:
   - clickNode: Canvas/Splash/btn_start
   - clickPoint: { x: 0.5, y: 0.82, unit: ratio }
   - wait: 1500ms
-  - collectPerf: { duration: 10s }
-  - assert:
-      fps: { p5: ">=20" }
 ```
 
 ### 支持步骤
@@ -193,8 +189,7 @@ steps:
 | `wait` | `1500ms` / `2s` | 等待 |
 | `action` | `{id, args}` | 执行外置业务动作（见下） |
 | `manual` | 提示字符串或 `{prompt}` | 人工接管：运行在此暂停，直到你点结束。**无超时** |
-| `assert` | `expression` / `nodeVisible` / `noPageError` / `fps.p5` | 断言；`expression` 为 JS 表达式，遍历 iframe 任一为真即通过 |
-| `collectPerf` | `{duration}` | 采集 FPS 并算 p5 |
+| `assert` | `expression` / `nodeVisible` / `noPageError` | 断言；`expression` 为 JS 表达式，遍历 iframe 任一为真即通过 |
 
 ### 批量业务动作
 

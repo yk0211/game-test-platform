@@ -160,7 +160,6 @@ steps:
   - wait: 2s
   # Stage 3: Cocos3 is now loaded; wait for the engine (auto-scans all iframes)
   - waitReady: { mode: cocos, timeout: 180s }
-  - collectPerf: { duration: 10s }
   # Capture screenshots / recordings from the device wall buttons, not from the DSL
 ```
 
@@ -174,9 +173,6 @@ steps:
   - clickNode: Canvas/Splash/btn_start
   - clickPoint: { x: 0.5, y: 0.82, unit: ratio }
   - wait: 1500ms
-  - collectPerf: { duration: 10s }
-  - assert:
-      fps: { p5: ">=20" }
 ```
 
 ### Supported steps
@@ -191,8 +187,7 @@ steps:
 | `clickPoint` | `{x, y, unit: ratio\|px}` | Click by ratio or pixel coordinates |
 | `wait` | `1500ms` / `2s` | Wait |
 | `manual` | prompt string or `{prompt}` | Manual takeover: run pauses here until you end it. **No timeout** — fully user-controlled |
-| `assert` | `nodeVisible` / `noPageError` / `fps.p5` | Assertions |
-| `collectPerf` | `{duration}` | Collect FPS and compute p5 |
+| `assert` | `nodeVisible` / `noPageError` | Assertions |
 
 Notes:
 

@@ -13,7 +13,7 @@ steps:
   # - waitReady: { mode: cocos, timeout: 180s }
   # 截图/录屏改为在设备墙手动点击，不再由 DSL 自动截图
   - wait: 1500ms
-  - collectPerf: { duration: 10s }
+
   # 人工接管：运行在此暂停，操作完游戏后在设备墙点「结束」继续（时间由你掌控，无超时）
   - manual: 请操作游戏，完成后点「结束」
 `

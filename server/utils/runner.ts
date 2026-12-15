@@ -4,7 +4,7 @@ import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame, clearFrameCache, frameHash } from './frame-cache'
-import { getHttpCache, isCacheableUrl, isRecentCacheHit, markCacheHit, setHttpCache } from './http-cache'
+import { beginHttpCacheFill, getHttpCache, getHttpCachePending, isCacheableUrl, isRecentCacheHit, markCacheHit, setHttpCache, settleHttpCacheFill } from './http-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
 import { bus, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, clearViewers, consoleViewerCount, clearConsoleViewers, clearNetLatency, setNetLatency } from './bus'
 import { pushConsole, takeConsoleAll, clearConsole, toJsonl } from './console-buffer'
@@ -88,22 +88,48 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     // 后续窗口直接从内存命中。动态 API/RSC/带 Set-Cookie 的响应不放进缓存。
     await context.route('**/*', async (route) => {
       const req = route.request()
-      if (req.method() !== 'GET' || !isCacheableUrl(req.url())) return route.continue()
-      const hit = getHttpCache(req.url())
+      const url = req.url()
+      if (req.method() !== 'GET' || !isCacheableUrl(url)) return route.continue()
+      const hit = getHttpCache(url)
       if (hit) {
-        markCacheHit(req.url())
+        markCacheHit(url)
         await route.fulfill({ status: hit.status, headers: hit.headers, body: hit.body })
         return
       }
-      await route.continue()
+      // 同 URL 只允许一次真实下载：其余请求等待同一份结果，避免重复下载时被
+      // 中断的半截响应覆盖缓存，保证所有窗口拿到的都是同一个完整文件。
+      const pending = getHttpCachePending(url)
+      if (pending) {
+        const entry = await pending
+        if (entry) {
+          markCacheHit(url)
+          await route.fulfill({ status: entry.status, headers: entry.headers, body: entry.body })
+          return
+        }
+      } else {
+        beginHttpCacheFill(url)
+      }
+      try {
+        await route.continue()
+      } catch (err) {
+        settleHttpCacheFill(url)
+        throw err
+      }
     })
     page.on('response', (resp) => {
       const req = resp.request()
-      if (isRecentCacheHit(resp.url())) return
-      if (req.method() !== 'GET' || !isCacheableUrl(resp.url()) || resp.status() !== 200) return
+      const url = resp.url()
+      // 无论是否入缓存，都要结束同 URL 的在途等待，避免后续请求一直挂住
+      if (isRecentCacheHit(url) || req.method() !== 'GET' || !isCacheableUrl(url) || resp.status() !== 200) {
+        settleHttpCacheFill(url)
+        return
+      }
       const headers = resp.headers()
-      void resp.body().then(body => setHttpCache(resp.url(), resp.status(), headers, body)).catch(() => {})
+      void resp.body()
+        .then(body => settleHttpCacheFill(url, setHttpCache(url, resp.status(), headers, body)))
+        .catch(() => settleHttpCacheFill(url))
     })
+    page.on('requestfailed', req => settleHttpCacheFill(req.url()))
     // 业务动作的原生输入通道：页面脚本里 JS 模拟的 input 事件对带格式的 React 表单不可靠，
     // 这里把 fill 交回 Playwright 在 Node 侧用 locator.fill()（走 CDP 真实输入）执行。
     await context.exposeBinding('__gtFill', async (source, selector: string, value: string) => {
@@ -383,10 +409,12 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     inputFlushScheduled = false
     const jobs = inputJobs.splice(0)
     if (inputJobsDropped >= 20) {
-      emitEvent(run, dr, deviceIdx, {
-        ts: Date.now(), level: 'info', type: 'input_stats',
-        text: `输入调度：已合并/丢弃 ${inputJobsDropped} 条高频指令（拖拽/重复按键）`,
-      })
+      if (dr) {
+        emitEvent(run, dr, deviceIdx, {
+          ts: Date.now(), level: 'info', type: 'input_stats',
+          text: `输入调度：已合并/丢弃 ${inputJobsDropped} 条高频指令（拖拽/重复按键）`,
+        })
+      }
       inputJobsDropped = 0
     }
     for (const job of jobs) {
@@ -839,7 +867,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         },
       })
     } else if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
-      dispatchInput(msg.action, { run: () => tapAt(session.page, deviceHasTouch, msg.x, msg.y) })
+      dispatchInput(msg.action, { run: () => tapAt(session.page, deviceHasTouch, msg.x!, msg.y!) })
     } else if (msg.action === 'swipe'
       && msg.fromX !== undefined && msg.fromY !== undefined
       && msg.toX !== undefined && msg.toY !== undefined) {
@@ -1379,21 +1407,6 @@ async function runStep(
         const errs = dr.events.filter(e => e.type === 'pageerror')
         if (errs.length) throw new Error(`assert 存在 pageerror：${errs[0]?.text || ''}`)
       }
-      if (arg.fps?.p5) {
-        const min = Number(String(arg.fps.p5).replace(/[^0-9.]/g, ''))
-        const fps = await page.evaluate(() => (window as any).__GAME_TEST__?.fps || [])
-        const p5 = percentile(fps, 5)
-        dr.fpsP5 = p5
-        if (p5 < min) throw new Error(`assert FPS p5=${p5} 低于 ${min}`)
-      }
-      return
-    }
-    case 'collectPerf': {
-      const duration = parseDuration(arg?.duration, 10_000)
-      await sleep(duration)
-      const fps = await page.evaluate(() => (window as any).__GAME_TEST__?.fps || [])
-      dr.fpsP5 = percentile(fps, 5)
-      emitEvent(run, dr, deviceIdx, { ts: Date.now(), level: 'info', type: 'perf', text: `fps_p5=${dr.fpsP5}` })
       return
     }
     case 'ai': {
@@ -1411,13 +1424,6 @@ function parseDuration(v: any, fallback: number): number {
   if (!m) return fallback
   const n = parseFloat(m[1] ?? '0')
   return m[2] === 's' ? n * 1000 : n
-}
-
-function percentile(values: number[], p: number): number {
-  if (!values.length) return 0
-  const arr = [...values].sort((a, b) => a - b)
-  const i = Math.max(0, Math.ceil((p / 100) * arr.length) - 1)
-  return arr[i] ?? 0
 }
 
 /** 执行单设备运行（由内存队列调度，每个占 1 个槽） */
@@ -1472,6 +1478,8 @@ export async function executeDeviceRun(
     const IDLE_GRACE_MS = 3_000
     const recording = !!cfg.recordingEnabled
     let frameMode: 'active' | 'sparse' | 'paused' = 'active'
+    /** 在闭包里读取当前帧模式：直接比较会被进入函数时的窄化结果误判为恒 false */
+    const isFramePaused = () => frameMode === 'paused'
     let viewers = viewerCount(runId, deviceIdx)
     let capturing = false
     let sessionDead = false
@@ -1538,7 +1546,8 @@ export async function executeDeviceRun(
       // 截图在独立 CDP 会话上串行，不进输入队列：输入指令不再被编码阻塞
       void (async () => {
         try {
-          if (sessionDead || frameMode === 'paused' || isInputActive(run.id, deviceIdx)) return
+          // 闭包执行时帧模式可能已被观看者逻辑改成 paused，读当前值而非进入时的窄化结果
+          if (sessionDead || isFramePaused() || isInputActive(run.id, deviceIdx)) return
           const startedAt = Date.now()
           const shot = await captureCdp.send('Page.captureScreenshot', {
             // 不用 fromSurface：多 Context 共用一个 Chrome 时，非前台 target 的 surface
@@ -1682,11 +1691,12 @@ export async function executeDeviceRun(
 
     // 每 5s 被动采样一次网络延迟：只走 WS 内存通道，不写 RunRecord/磁盘
     let samplingNet = false
+    const activeSession = session! // 此处 session 已创建；捕获非空引用供定时器闭包使用
     netTimer = setInterval(async () => {
       if (samplingNet || sessionDead || dr.status !== 'running') return
       samplingNet = true
       try {
-        const s = await sampleNetLatency(session.page)
+        const s = await sampleNetLatency(activeSession.page)
         setNetLatency(runId, deviceIdx, s.ms, s.source)
       } finally { samplingNet = false }
     }, 5000)
