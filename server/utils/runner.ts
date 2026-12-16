@@ -251,28 +251,34 @@ async function runConfiguredCommand(
  * rotate/network 直接改本设备的 CDP 会话，不影响其它窗口。
  */
 /**
- * 用户输入活跃标记，按输入类型分档：
- * - touch/drag：tap 依赖 touchStart/touchEnd 的短间隔，抓帧占渲染进程会拉长间隔导致手势失效，
- *   因此保留 800ms 静默期，期间停抓。
- * - key/IME：按键是离散事件，不存在手势时序问题。若也用 800ms，持续打字时画面会一直冻结，
- *   停手后再叠加低帧率周期，表现为「输入 2 秒才显示」。键盘用极短保护即可。
+ * 输入保护分档：
+ * - touch：touchStart/touchEnd 这类短手势怕被抓帧拉长间隔，保留 800ms 停抓窗口。
+ * - drag：持续滑动不再整段停抓，改由抓帧侧按手势帧率 + 编码耗时限速，画面才能跟手更新。
+ * - key/IME：离散输入用 120ms 短保护即可。
  */
-type InputKind = 'touch' | 'key'
-const inputActivity = new Map<string, { at: number; quiet: number }>()
+type InputKind = 'touch' | 'drag' | 'key'
+const inputActivity = new Map<string, { at: number; quiet: number; kind: InputKind }>()
 const TOUCH_QUIET_MS = 800
 const KEY_QUIET_MS = 120
+/** 手势补帧目标上限：跟随配置的最大帧率，不为了跟手把编码队列打满 */
+const GESTURE_FRAME_FPS = 8
 
 /** 每设备一条输入串行队列的 key：只保证 drag 的 start/move/end 顺序，不再混入截图。 */
 const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
-const markInput = (runId: string, deviceIdx: number, kind: InputKind) =>
-  inputActivity.set(inputKey(runId, deviceIdx), { at: Date.now(), quiet: kind === 'touch' ? TOUCH_QUIET_MS : KEY_QUIET_MS })
+const markInput = (runId: string, deviceIdx: number, kind: InputKind) => {
+  const quiet = kind === 'touch' ? TOUCH_QUIET_MS : kind === 'key' ? KEY_QUIET_MS : 0
+  inputActivity.set(inputKey(runId, deviceIdx), { at: Date.now(), quiet, kind })
+}
+/** 是否处于禁止抓帧窗口；持续 drag 不在此列，由手势帧率与 captureMs 自行限速 */
 const isInputActive = (runId: string, deviceIdx: number) => {
   const v = inputActivity.get(inputKey(runId, deviceIdx))
-  return !!v && Date.now() - v.at < v.quiet
+  return !!v && v.kind !== 'drag' && Date.now() - v.at < v.quiet
 }
 
 /** 输入后请求尽快补一帧的回调（由帧循环注册），避免打字时画面停在上一个抓帧周期 */
 const inputFrameKickers = new Map<string, () => void>()
+/** 持续滑动时把帧率抬到手势档并安排下一帧（由帧循环注册） */
+const gestureFrameKickers = new Map<string, () => void>()
 
 function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, device: DeviceProfile): () => void {
   const deviceHasTouch = device.descriptor.hasTouch
@@ -294,23 +300,31 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
 
   /**
    * 触摸事件单独走一条串行链：touchStart/move/end 必须按到达顺序被渲染进程消费。
-   * 高频 move 在 8ms 窗口内只保留最新坐标，避免渲染慢时 CDP 队列堆积、
-   * touchEnd 排在几十个 move 后面才送达（表现为滑动发飘、松手延迟）。
+   * 高频 move 在 12ms 窗口内只保留最新坐标；发送期间又到达的更新直接覆盖未发送的点，
+   * 避免 CDP 变慢时积压一串过期坐标（表现为滑动发飘、松手延迟）。
    */
-  const TOUCH_MOVE_COALESCE_MS = 8
+  const TOUCH_MOVE_COALESCE_MS = 12
   let touchChain: Promise<void> = Promise.resolve()
   /** 每指只留最新坐标：多指时不能互相覆盖 */
   const pendingMoves = new Map<number, { x: number; y: number }>()
   let moveTimer: ReturnType<typeof setTimeout> | null = null
+  /** move 任务是否已在串行链中；为 true 时新 move 只更新 pendingMoves，不再入链 */
+  let moveSending = false
 
   function flushPendingMoves() {
     moveTimer = null
+    if (moveSending || !pendingMoves.size) return
+    // 只在链路空闲时取一次快照：发送期间到达的更新留给下一轮，
+    // CDP 慢时自动折叠成最新坐标，既不会积压过期点，也不会把后续 move 全部饿死。
     const moves = [...pendingMoves.entries()]
     pendingMoves.clear()
-    if (!moves.length) return
+    moveSending = true
     touchChain = touchChain.then(async () => {
       for (const [pointerId, p] of moves) await dragMove(pointerId, p.x, p.y)
-    }).catch(() => {})
+    }).catch(() => {}).finally(() => {
+      moveSending = false
+      if (pendingMoves.size && !moveTimer) moveTimer = setTimeout(flushPendingMoves, TOUCH_MOVE_COALESCE_MS)
+    })
   }
 
   function queueTouchMove(pointerId: number, x: number, y: number) {
@@ -404,14 +418,16 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }
 
   /**
-   * 输入统一入口：打静默期标记、按需补帧，然后交给调度器。
-   * 只有拖拽进行中用长静默期保护手势；松手/点击/键盘是离散事件，用短静默期并立即补帧。
+   * 输入统一入口：打保护标记、按需补帧，然后交给调度器。
+   * touchStart/End 用长静默期保护短手势；持续 move 不停抓帧，改用节流补帧保持跟手。
    */
   function dispatchInput(action: string, job: InputJob) {
-    // dragEnd/swipe 也是手势：在 touchEnd 真正下发前保持静默，避免抓帧插进手势时序
     const inGesture = action === 'dragStart' || action === 'dragMove' || action === 'dragEnd' || action === 'swipe'
-    markInput(run.id, deviceIdx, inGesture ? 'touch' : 'key')
+    // 只有 start/end 这类短手势需要 800ms 停抓保护；持续 move 只标记 drag 并请求手势补帧。
+    const kind: InputKind = action === 'dragMove' ? 'drag' : inGesture ? 'touch' : 'key'
+    markInput(run.id, deviceIdx, kind)
     if (!inGesture) kickFrameAfterKey()
+    else if (action === 'dragMove') gestureFrameKickers.get(inputKey(run.id, deviceIdx))?.()
     submitInput(job)
   }
 
@@ -1395,6 +1411,7 @@ export async function executeDeviceRun(
   scope.onDispose(() => {
     inputActivity.delete(inputKey(runId, deviceIdx))
     inputFrameKickers.delete(inputKey(runId, deviceIdx))
+    gestureFrameKickers.delete(inputKey(runId, deviceIdx))
     clearFocusedFrame(inputKey(runId, deviceIdx))
   })
   let session: Session | null = null
@@ -1475,9 +1492,21 @@ export async function executeDeviceRun(
     })
 
     /**
+     * 滑动补帧：把帧率抬到手势档并立即安排下一帧。
+     * 与键盘补帧不同，这里不 stopFrameTimer——持续 move 会不断调用，
+     * 重排计时器反而可能让本轮抓帧永远等不到执行。
+     */
+    gestureFrameKickers.set(inputKey(runId, deviceIdx), () => {
+      if (sessionDead || frameMode === 'paused') return
+      currentFps = Math.max(currentFps, Math.min(MAX_FRAME_FPS, GESTURE_FRAME_FPS))
+      sameFrames = 0
+      scheduleFrame()
+    })
+
+    /**
      * 抓一帧设备物理像素图推给设备墙 + 录屏。
      * capturing 防止上一张还没编码完就叠下一张；截图在独立 CDP 会话，
-     * 入队前和出队后各查一次输入活跃，避免编码占用渲染进程时打断手势。
+     * 入队前和出队后各查一次输入保护窗口：短手势仍停抓，持续 drag 不阻断。
      */
     const grabFrame = () => {
       frameTimer = null
