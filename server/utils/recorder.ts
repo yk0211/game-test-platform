@@ -94,8 +94,9 @@ export class FrameRecorder {
   push(frame: Buffer, broadcast = true): void {
     if (this.finished) return
     if (broadcast) {
-      // broadcastFrame 内部既广播也缓存末帧，供新订阅者回放
-      broadcastFrame(this.runId, this.deviceIdx, frame)
+      // dedupe=true：画面静止（字节不变）时跳过广播，省 WS 传输与前端解码；
+      // 末帧缓存仍更新，新订阅者回放不受影响。
+      broadcastFrame(this.runId, this.deviceIdx, frame, true)
     }
   }
 

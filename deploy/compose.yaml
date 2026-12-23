@@ -35,11 +35,20 @@ services:
       NUXT_HIRES_DPR_CAP: ${NUXT_HIRES_DPR_CAP:-3}
       # 实时推帧按 2x 出图；设备模拟/静态截图仍是 3x。设为 0 可关闭降采样。
       NUXT_FRAME_DPR_CAP: ${NUXT_FRAME_DPR_CAP:-2}
-      # 帧源：3x 自适应抓帧。实时帧默认 jpeg（编码快 3 倍），静态截图仍为 webp
+      # 帧源：captureScreenshot 自适应抓帧，保留 2x/3x 物理像素与 JPEG 质量，不牺牲清晰度。
+      # 实时帧默认 jpeg（编码快 3 倍），静态截图仍为 webp
       NUXT_FRAME_FORMAT: ${NUXT_FRAME_FORMAT:-jpeg}
       NUXT_FRAME_QUALITY: ${NUXT_FRAME_QUALITY:-78}
-      NUXT_FRAME_FPS: ${NUXT_FRAME_FPS:-4}
-      NUXT_MAX_FRAME_FPS: ${NUXT_MAX_FRAME_FPS:-8}
+      # captureScreenshot 抓帧来源：false=页面视图（默认），true=合成器 surface
+      NUXT_FRAME_FROM_SURFACE: ${NUXT_FRAME_FROM_SURFACE:-false}
+      # 实时帧抓帧源：canvas=页内 canvas.toDataURL（快），screenshot=CDP 截图；canvas 失败自动回退
+      NUXT_FRAME_SOURCE: ${NUXT_FRAME_SOURCE:-canvas}
+      # 并发在途抓帧路数：1=串行（约 14fps），2/3 利用截图延迟重叠把吞吐提到 26/34fps
+      NUXT_FRAME_INFLIGHT: ${NUXT_FRAME_INFLIGHT:-3}
+      # 解锁帧率硬顶：原先 maxFrameFps=8 封顶，即使单帧编码降到 20~25ms 也只跑 8fps。
+      # 解锁到 60 后帧率由真实编码耗时决定（软渲染下约 20fps），画质完全不变。
+      NUXT_FRAME_FPS: ${NUXT_FRAME_FPS:-10}
+      NUXT_MAX_FRAME_FPS: ${NUXT_MAX_FRAME_FPS:-60}
       NUXT_SPARSE_FPS: ${NUXT_SPARSE_FPS:-2}
       NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000
       # 三个常驻 Chrome 实例组成浏览器池：一个实例崩了只影响该实例上的 Context。
@@ -69,8 +78,22 @@ services:
 
   browserless-1: &bl
     image: ${BROWSERLESS_IMAGE}
+    # 在官方 headless 镜像上补 Mesa EGL/GL 栈（原镜像只有 libGL/libGLX，没有 libEGL）
+    build:
+      context: .
+      dockerfile: browserless.Dockerfile
+      args:
+        BROWSERLESS_IMAGE: ${BROWSERLESS_IMAGE}
     restart: unless-stopped
-    shm_size: 2gb                        # Chrome 软渲染依赖 /dev/shm；rootless 下仍受宿主机上限约束
+    shm_size: 2gb                        # Chrome 依赖 /dev/shm；rootless 下仍受宿主机上限约束
+    # 透传 WSL2 的 vGPU 内核通道，并挂载 WSL 的 GPU 用户态库。
+    # WSL 硬件加速不是单个 /dev/dxg：d3d12_dri 还需要 /usr/lib/wsl/lib 下的
+    # libd3d12/libd3d12core/libdxcore 及 /usr/lib/wsl/drivers 才能初始化。
+    devices:
+      - "/dev/dxg:/dev/dxg"
+    volumes:
+      - /usr/lib/wsl/lib:/usr/lib/wsl/lib:ro
+      - /usr/lib/wsl/drivers:/usr/lib/wsl/drivers:ro
     environment:
       # 关闭鉴权：Playwright connectOverCDP 的两步流程里，第二步连 /json/version
       # 返回的 webSocketDebuggerUrl（不带 token），v1 镜像会因 TOKEN 校验返回 403。
@@ -86,6 +109,17 @@ services:
       CONNECTION_TIMEOUT: -1
       TIMEOUT: 900000
       HEALTH: "true"
+      # 让 Mesa EGL surfaceless 走 WSL d3d12 驱动（经 /dev/dxg 到宿主 RX550）。
+      # 注意：前面必须挂上 /usr/lib/wsl/lib 并加入动态库搜索路径，否则 d3d12 驱动
+      # 会因缺 libd3d12/libdxcore 初始化失败，回落 surfaceless swrast → EGL 初始化失败。
+      GALLIUM_DRIVER: d3d12
+      MESA_LOADER_DRIVER_OVERRIDE: d3d12
+      LIBGL_ALWAYS_SOFTWARE: "0"
+      EGL_PLATFORM: surfaceless
+      LD_LIBRARY_PATH: /usr/lib/wsl/lib
+      # 硬件 ANGLE 后端使用系统 EGL（Mesa d3d12 → /dev/dxg → RX550）。
+      # 若硬件路径不可用，ANGLE 会静默回退内置 SwiftShader；这时检查 MESA_DEBUG 日志。
+      DEFAULT_LAUNCH_ARGS: '["--use-gl=angle","--use-angle=gl-egl","--ignore-gpu-blocklist","--enable-gpu-rasterization","--enable-zero-copy","--autoplay-policy=no-user-gesture-required","--disable-dev-shm-usage","--memory-pressure-off","--disable-renderer-backgrounding","--disable-background-timer-throttling","--disable-backgrounding-occluded-windows","--disable-http2"]'
     cpus: "8"
     mem_limit: 12g
     networks: [internal, egress]

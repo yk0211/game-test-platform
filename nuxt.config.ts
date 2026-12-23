@@ -26,16 +26,27 @@ export default defineNuxtConfig({
     // 仅实时帧按此上限降采样。默认 2x 可少编解码约 55% 像素，显著提升游戏帧率。
     // 运行时用 NUXT_FRAME_DPR_CAP 覆盖；0=不额外限制。
     frameDprCap: 2,
-    // 帧源：captureScreenshot 抓帧频率。3x 图编码较重，默认从 4fps 起步；
+    // 帧源：captureScreenshot 抓帧频率，保留 2x/3x 物理像素与 JPEG 质量，不牺牲清晰度。
     // 画面持续变化可升到 maxFrameFps，连续静止降到 sparseFps。
+    // maxFrameFps 原为 8 的硬顶：即使单帧编码降到 20~25ms 也只跑 8fps，解锁到 60 后由真实编码耗时决定。
     // 实时帧默认 JPEG：3x 单帧编码约 60ms，WebP 约 190ms（体积换延迟，不划算）。
     // 截图在独立 CDP 会话上执行，输入延迟优先。
     // 运行时用 NUXT_FRAME_FORMAT / NUXT_FRAME_QUALITY / NUXT_FRAME_FPS 等覆盖。
     frameFormat: 'jpeg',
     frameQuality: 78,
-    frameFps: 4,
-    maxFrameFps: 8,
+    frameFps: 10,
+    maxFrameFps: 60,
     sparseFps: 2,
+    // captureScreenshot 的 fromSurface：false=走页面视图抓帧（默认，避免多 Context 抓到白帧）；
+    // true=从合成器 surface 抓帧，GPU 路径下可能更快，运行时用 NUXT_FRAME_FROM_SURFACE 覆盖。
+    frameFromSurface: false,
+    // 实时帧抓帧源：canvas=页内 canvas.toDataURL（绕开 captureScreenshot 管线，快）；
+    // screenshot=CDP 截图。canvas 取不到时会自动回退 screenshot。运行时用 NUXT_FRAME_SOURCE 覆盖。
+    frameSource: 'canvas',
+    // 并发在途抓帧路数：captureScreenshot 单帧约 80ms 主要是合成器/编码延迟，
+    // 多路并发几乎不增加单帧耗时却能线性提高吞吐（2 路实测 26fps，3 路预期 30~35fps）。
+    // 上限 4，过高会与游戏抢 GPU 反而拖低 page_fps。运行时用 NUXT_FRAME_INFLIGHT 覆盖。
+    frameInflight: 3,
     browserlessEndpoint: process.env.BROWSERLESS_ENDPOINT || 'ws://browserless-1:3000',
     // 三个 Browserless 端点组成常驻 Chrome 池；每个 Chrome 承载多个隔离 Context。
     browserlessEndpoints: process.env.BROWSERLESS_ENDPOINTS

@@ -3,6 +3,7 @@ import type { Session } from './run-session'
 import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
+import { CANVAS_FRAME_SOURCE } from './canvas-frame'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame, frameHash } from './frame-cache'
 import { installSharedHttpCache } from './http-cache'
@@ -47,6 +48,15 @@ function frameDpr(device: DeviceProfile): number {
  */
 const FRAME_FORMAT = (cfg.frameFormat || 'jpeg') as 'jpeg' | 'webp'
 const FRAME_QUALITY = Number(cfg.frameQuality) || 78
+/** fromSurface：false 走页面视图抓帧（多 Context 下不会抓到白帧）；true 走合成器 surface */
+const FRAME_FROM_SURFACE = cfg.frameFromSurface === true || String(cfg.frameFromSurface) === 'true'
+/**
+ * 实时帧抓帧源：
+ * - canvas：页内对游戏主 canvas 调 toDataURL 取 JPEG（绕开 captureScreenshot 的合成器同步/拷贝，快得多）
+ * - screenshot：CDP Page.captureScreenshot（DOM 覆盖层页面或 canvas 不可用时的兜底）
+ * 默认 canvas；canvas 取帧连续失败会自动回退 screenshot 并输出事件。
+ */
+const FRAME_SOURCE = String(cfg.frameSource || 'canvas').toLowerCase() === 'screenshot' ? 'screenshot' : 'canvas'
 /** 有人观看 / 无人观看但需录屏时的抓帧频率 */
 const FRAME_FPS = Math.max(1, Number(cfg.frameFps) || 4)
 const SPARSE_FPS = Math.max(1, Number(cfg.sparseFps) || 2)
@@ -69,6 +79,8 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     await context.addInitScript({ content: COCOS_BRIDGE_SOURCE })
     // 网络守卫：包装 WebSocket，使“断线”能关闭已建立的长连接（CDP offline 拦不住存量连接）
     await context.addInitScript({ content: NET_GUARD_SOURCE })
+    // 页内 canvas 取帧：注入主 canvas 选择 + toDataURL 辅助函数（并强制 preserveDrawingBuffer）
+    if (FRAME_SOURCE === 'canvas') await context.addInitScript({ content: CANVAS_FRAME_SOURCE })
     const page = await context.newPage()
     // 跨 Context 共享静态资源缓存：安装后本 Context 的静态 GET 由缓存统一接管，
     // 缓存的命中/去重/完整性校验/淘汰等细节全部封装在 installSharedHttpCache 内。
@@ -563,7 +575,8 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
       const shot = await session.captureCdp.send('Page.captureScreenshot', {
         format: 'png', fromSurface: true, captureBeyondViewport: false,
       }) as { data?: string }
-      if (shot.data) broadcastFrame(run.id, deviceIdx, Buffer.from(shot.data, 'base64'))
+      // dedupe=true 保持 lastHashes 与最后广播帧同步（PNG 与 JPEG hash 必不同，旋转帧仍会广播）
+      if (shot.data) broadcastFrame(run.id, deviceIdx, Buffer.from(shot.data, 'base64'), true)
     } catch { /* 末帧刷新失败不影响 CDP 视口已生效 */ }
   }
 
@@ -1440,16 +1453,25 @@ export async function executeDeviceRun(
     /** 在闭包里读取当前帧模式：直接比较会被进入函数时的窄化结果误判为恒 false */
     const isFramePaused = () => frameMode === 'paused'
     let viewers = viewerCount(runId, deviceIdx)
-    let capturing = false
+    // 抓帧流水线：单帧截图含 GPU 读回/编码约 80ms，主要在等合成器/编码延迟而非带宽，
+    // 多路在途让各帧重叠执行（双并发与单发同耗时），后发先至时只保留最新序号帧。
+    // 截图仍在独立 CDP 会话，不占输入队列；上限 4，过高会与游戏抢 GPU。
+    const FRAME_INFLIGHT = Math.min(4, Math.max(1, Number(cfg.frameInflight) || 2))
+    let inflightFrames = 0
+    let frameSeq = 0
+    let lastAppliedSeq = 0
+    let lastDispatchAt = 0
     let sessionDead = false
-    // 自适应状态：画面连续变化升频、连续静止降频；编码耗时作为硬上限，避免 CDP 队列堆积
+    // 自适应状态：画面连续变化升频、连续静止降频；由在途上限自然限流，不再用单帧耗时封顶
     let currentFps = FRAME_FPS
     let lastFrameHash = 0
     let sameFrames = 0
     let captureMs = 0
-    // 诊断计数：每 20 张报一次实际编码耗时，便于确认卡顿是否来自抓帧本身
+    // 诊断计数：每 20 张报一次实际编码耗时与真实吞吐
     let statsFrames = 0
     let statsMs = 0
+    let statsCdpMs = 0
+    let statsWindowAt = 0
 
     const stopFrameTimer = () => {
       if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
@@ -1470,13 +1492,14 @@ export async function executeDeviceRun(
     session.page.on('close', () => markDead('页面关闭'))
 
     /**
-     * 递归 setTimeout 而非 setInterval：每次按当前自适应帧率与上一张编码耗时安排下一帧。
-     * 编码耗时是硬下限——宁可降帧也不让 CDP 队列堆积，否则输入会被拖慢。
+     * 递归 setTimeout 安排下一次抓帧发起：按当前自适应帧率控制节奏；
+     * 在途已满时先不排，等某一路在 finally 里释放槽位后再继续。
      */
     const scheduleFrame = () => {
-      if (frameTimer || sessionDead || frameMode === 'paused') return
-      const delay = Math.max(1000 / currentFps, captureMs * 1.2)
-      frameTimer = scope.trackTimer(setTimeout(grabFrame, delay))
+      if (frameTimer || sessionDead || frameMode === 'paused' || inflightFrames >= inflightLimit()) return
+      const interval = 1000 / currentFps
+      const wait = Math.max(0, interval - (Date.now() - lastDispatchAt))
+      frameTimer = scope.trackTimer(setTimeout(grabFrame, wait))
     }
 
     /**
@@ -1503,32 +1526,222 @@ export async function executeDeviceRun(
       scheduleFrame()
     })
 
+    // 页内 canvas 取帧状态。
+    // - 页面加载/登录阶段没有 canvas 是常态，不能因此回退；不存在 canvas 的时间段继续走
+    //   CDP 截图兜底（多路并发），同时低频探测页面，一旦 canvas 出现立即切回 canvas 取帧。
+    // - 只有 canvas 已存在但取不到有效像素（跨域污染 / 空白）连续 3 次，才回退 CDP 截图；
+    //   冷却 CANVAS_RETRY_MS 后自动重试恢复。
+    // - 探测结果缓存到 canvasTarget（定位到的 frame），命中期间只 evaluate 该 frame。
+    type CanvasGrab = {
+      status: 'ok' | 'no-canvas' | 'frame-error' | 'blank' | 'error'
+      data?: string
+      w?: number
+      h?: number
+      count?: number
+      sample?: string
+      tags?: { img?: number; video?: number; svg?: number; div?: number; iframe?: number }
+      reason?: string
+    }
+    let useScreenshotSource = FRAME_SOURCE === 'screenshot'
+    let canvasFailStreak = 0
+    let canvasRetryAt = 0
+    let canvasSizeNote = ''
+    let canvasTarget: any = null
+    let lastCanvasProbeAt = 0
+    let canvasDiagAt = 0
+    const CANVAS_RETRY_MS = 60_000
+    /** 未定位到 canvas 时的全量探测最小间隔：探测一次较贵（遍历全部 frame），不能用抓帧频率去扫 */
+    const CANVAS_PROBE_MS = 2_000
+    // canvas 取帧的 toDataURL 编码在页面主线程同步执行：多路并发只会让多份编码在主线程排队，
+    // 反而拖垮游戏渲染，因此已定位到 canvas 时在途上限压到 1；走截图兜底时恢复多路并发。
+    const inflightLimit = () => (useScreenshotSource || !canvasTarget ? FRAME_INFLIGHT : 1)
+
+    const SHORT_URL = (u: string) => (u.replace(/^https?:\/\//, '').split('?')[0].slice(0, 60) || 'about:blank')
+
     /**
-     * 抓一帧设备物理像素图推给设备墙 + 录屏。
-     * capturing 防止上一张还没编码完就叠下一张；截图在独立 CDP 会话，
+     * 在所有 frame 里找游戏主 canvas 取 JPEG/PNG base64（游戏常嵌在 iframe 里，故遍历 frame）。
+     * 已定位 canvasTarget 时只问它；否则按 CANVAS_PROBE_MS 限流全量探测，其余帧直接返回 no-canvas 走截图兜底。
+     */
+    const grabCanvasData = async (): Promise<CanvasGrab> => {
+      const page = session?.page
+      if (!page) return { status: 'no-canvas', reason: 'no page' }
+      const mime = FRAME_FORMAT === 'png' ? 'image/png' : FRAME_FORMAT === 'webp' ? 'image/webp' : 'image/jpeg'
+      const quality = mime === 'image/png' ? undefined : FRAME_QUALITY / 100
+      const evalFrame = async (frame: any, timeoutMs = 1200): Promise<{ r: CanvasGrab; ms: number; err?: string }> => {
+        const t0 = Date.now()
+        let timer: any
+        try {
+          const res = await Promise.race([
+            frame.evaluate(
+              ([t, q]: any) => (window as any).__gtGrabCanvasFrame?.(t, q) ?? null,
+              [mime, quality] as any,
+            ),
+            new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`evaluate timeout ${timeoutMs}ms`)), timeoutMs) }),
+          ]) as any
+          clearTimeout(timer)
+          // 兼容两种返回：新版结构化对象 / 旧版纯 base64 字符串
+          const r: CanvasGrab = typeof res === 'string'
+            ? { status: 'ok', data: res }
+            : (res && typeof res === 'object' ? res : { status: 'no-canvas' })
+          return { r, ms: Date.now() - t0 }
+        } catch (e: any) {
+          clearTimeout(timer)
+          return { r: { status: 'frame-error', reason: String(e?.message || e) }, ms: Date.now() - t0, err: String(e?.message || e) }
+        }
+      }
+      const usable = (r: CanvasGrab) => r.status === 'ok' && typeof r.data === 'string' && r.data.length > 2000
+
+      // 已定位 canvas 所在 frame：只问它，避免每帧都遍历全部 frame
+      if (canvasTarget) {
+        if (canvasTarget.isDetached?.()) {
+          canvasTarget = null
+        } else {
+          const { r } = await evalFrame(canvasTarget)
+          if (usable(r)) return r
+          if (r.status === 'blank' || r.status === 'error') return r
+          // frame 已重载/页面跳转：重新全量探测（立即，不受限流）
+          canvasTarget = null
+          lastCanvasProbeAt = 0
+        }
+      }
+
+      const now = Date.now()
+      if (now - lastCanvasProbeAt < CANVAS_PROBE_MS) return { status: 'no-canvas' }
+      lastCanvasProbeAt = now
+      const frames = page.frames()
+      const timed: string[] = []
+      let best: CanvasGrab = { status: 'no-canvas' }
+      let bestFrame: any = null
+      let bestLen = 0
+      for (const frame of frames) {
+        const { r, ms } = await evalFrame(frame)
+        if (usable(r)) {
+          if (!best.data || (r.data as string).length > bestLen) { best = r; bestFrame = frame; bestLen = (r.data as string).length }
+        } else if (r.status !== 'ok' && r.status !== 'no-canvas' && best.status === 'no-canvas') {
+          best = r
+        }
+        const url = SHORT_URL(frame.url())
+        const extra = r.count !== undefined
+          ? ` canvas=${r.count}${r.sample ? ` [${r.sample}]` : ''}${r.tags ? ` img=${r.tags.img} svg=${r.tags.svg} video=${r.tags.video} iframe=${r.tags.iframe}` : ''}`
+          : ''
+        const errNote = r.status === 'frame-error' && r.reason ? ` (${r.reason.slice(0, 80)})` : ''
+        timed.push(`${url} ${r.status}${extra}${errNote}${ms >= 100 ? ` ${ms}ms` : ''}`)
+      }
+      if (bestFrame) {
+        canvasTarget = bestFrame
+        return best
+      }
+      // 探测诊断：最多每 15s 上报一次，用来确认为什么找不到 canvas（frames 列表 / 标签计数 / 耗时）
+      if (now - canvasDiagAt > 15_000) {
+        canvasDiagAt = now
+        emitEvent(run, dr, deviceIdx, {
+          ts: now, level: 'info', type: 'canvas_probe',
+          text: `canvas 探测（${frames.length} 个 frame）：${timed.join(' | ')}`,
+        })
+      }
+      // 有 frame 的 evaluate 直接抛错（跨域 iframe / 已卸载）而其余 frame 都没有 canvas
+      if (best.status === 'no-canvas' && timed.some(x => x.includes('frame-error'))) {
+        const errFrame = timed.find(x => x.includes('frame-error'))!
+        return { status: 'frame-error', reason: errFrame }
+      }
+      return best
+    }
+
+    const fallbackToScreenshot = (reason: string) => {
+      if (useScreenshotSource) return
+      useScreenshotSource = true
+      canvasTarget = null
+      canvasRetryAt = Date.now() + CANVAS_RETRY_MS
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'warn', type: 'frame_source',
+        text: `页内 canvas 取帧不可用（${reason}），已回退为 CDP 截图；${CANVAS_RETRY_MS / 1000}s 后自动重试`,
+      })
+    }
+
+    /** 回退后的重试：冷却期满由单路尝试一次 canvas，成功则恢复，失败再等一个冷却周期 */
+    const retryCanvasSource = async (): Promise<CanvasGrab | null> => {
+      canvasRetryAt = Date.now() + CANVAS_RETRY_MS
+      lastCanvasProbeAt = 0
+      const grab = await grabCanvasData()
+      if (grab.status === 'ok' && grab.data) {
+        useScreenshotSource = false
+        canvasFailStreak = 0
+        canvasRetryAt = 0
+        canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
+        emitEvent(run, dr, deviceIdx, {
+          ts: Date.now(), level: 'info', type: 'frame_source',
+          text: `页内 canvas 取帧已恢复${canvasSizeNote}`,
+        })
+        return grab
+      }
+      return null
+    }
+
+    /**
+     * 发起一帧抓取（异步，不阻塞调度）：多路在途，后发先至时只应用序号最新的一帧。
+     * 帧源优先页内 canvas toDataURL，不可用时回退 CDP captureScreenshot。
      * 入队前和出队后各查一次输入保护窗口：短手势仍停抓，持续 drag 不阻断。
      */
     const grabFrame = () => {
       frameTimer = null
-      if (capturing || sessionDead || !session || frameMode === 'paused') return
-      if (isInputActive(run.id, deviceIdx)) { scheduleFrame(); return }
-      capturing = true
+      if (sessionDead || !session || frameMode === 'paused') return
+      if (inflightFrames >= inflightLimit()) return
+      if (isInputActive(run.id, deviceIdx)) {
+        // 输入手势进行中暂停发起：固定 50ms 轮询而非立即重排，避免空转
+        frameTimer = scope.trackTimer(setTimeout(grabFrame, 50))
+        return
+      }
+      const seq = ++frameSeq
+      inflightFrames++
+      lastDispatchAt = Date.now()
       const captureCdp = session.captureCdp
-      // 截图在独立 CDP 会话上串行，不进输入队列：输入指令不再被编码阻塞
+      // 截图在独立 CDP 会话上并发，不进输入队列：输入指令不再被编码阻塞
       void (async () => {
         try {
           // 闭包执行时帧模式可能已被观看者逻辑改成 paused，读当前值而非进入时的窄化结果
           if (sessionDead || isFramePaused() || isInputActive(run.id, deviceIdx)) return
           const startedAt = Date.now()
-          const shot = await captureCdp.send('Page.captureScreenshot', {
-            // 不用 fromSurface：多 Context 共用一个 Chrome 时，非前台 target 的 surface
-            // 可能未产出内容，抓到纯白帧。按 view 抓仍保留 CDP 的 DPR 物理像素。
-            format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: false, captureBeyondViewport: false,
-            optimizeForSpeed: true,
-            ...(frameClip ? { clip: frameClip } : {}),
-          }) as { data?: string }
-          if (shot.data && !sessionDead) {
-            const buf = Buffer.from(shot.data, 'base64')
+          let data: string | undefined
+          // 本帧实际帧源：canvas 探测不到时即使未回退，该帧也是截图兜底，诊断文案要如实反映
+          let actualSource: 'canvas' | 'screenshot' = 'screenshot'
+          if (!useScreenshotSource) {
+            const grab = await grabCanvasData()
+            data = grab.data
+            if (data) {
+              actualSource = 'canvas'
+              canvasFailStreak = 0
+              canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
+            } else if (grab.status === 'blank' || grab.status === 'error') {
+              // canvas 存在但取不到有效像素：跨域污染 / 空白画面，连续 3 次回退截屏
+              if (++canvasFailStreak >= 3) {
+                const size = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
+                fallbackToScreenshot(`canvas 存在但取帧失败（${grab.status}${size}${grab.reason ? `: ${grab.reason}` : ''}）`)
+              }
+            }
+            // no-canvas / frame-error：页面尚未渲染出游戏 canvas（加载/登录阶段常态），本帧直接走截屏兜底，不回退
+          } else if (canvasRetryAt && Date.now() >= canvasRetryAt) {
+            // 回退冷却期满：单路重试 canvas，成功即恢复（避免跨域污染这类一次性误判永久锁死）
+            const grab = await retryCanvasSource()
+            data = grab?.data
+            if (data) actualSource = 'canvas'
+          }
+          if (!data) {
+            const shot = await captureCdp.send('Page.captureScreenshot', {
+              // fromSurface=false 时按页面视图抓帧，多 Context 下不会抓到白帧；
+              // fromSurface=true 走合成器 surface，GPU 路径下更快（可用 NUXT_FRAME_FROM_SURFACE 切换）。
+              format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: FRAME_FROM_SURFACE, captureBeyondViewport: false,
+              optimizeForSpeed: true,
+              ...(frameClip ? { clip: frameClip } : {}),
+            }) as { data?: string }
+            data = shot.data
+          }
+          // 抓帧往返耗时（canvas 路径为 evaluate 往返含页内编码，截图路径含 Chrome 编码与传输）
+          const cdpMs = Date.now() - startedAt
+          if (data && !sessionDead) {
+            // 并发抓帧可能后发先至：只应用序号更新的一帧，旧帧直接丢弃
+            if (seq <= lastAppliedSeq) return
+            lastAppliedSeq = seq
+            const buf = Buffer.from(data, 'base64')
             // 内容变化驱动：连续 3 帧一致视为静止并降频，任一帧不同立刻升频。
             // 以画面实际变化为准，游戏渲染 60fps 但画面静止时不会白抓。
             const h = frameHash(buf)
@@ -1540,21 +1753,28 @@ export async function executeDeviceRun(
             }
             lastFrameHash = h
             captureMs = Date.now() - startedAt
+            if (!statsWindowAt) statsWindowAt = Date.now()
             statsFrames++
             statsMs += captureMs
+            statsCdpMs += cdpMs
             if (statsFrames >= 20) {
+              const elapsed = Math.max(1, Date.now() - statsWindowAt)
               emitEvent(run, dr, deviceIdx, {
                 ts: Date.now(), level: 'info', type: 'frame_stats',
-                text: `抓帧诊断：平均 ${Math.round(statsMs / statsFrames)}ms/张，编码上限约 ${Math.round(1000 * statsFrames / statsMs)}fps`,
+                text: `抓帧诊断（${actualSource}${actualSource === 'canvas' ? canvasSizeNote : ''}）：平均 ${Math.round(statsMs / statsFrames)}ms/张（CDP 往返 ${Math.round(statsCdpMs / statsFrames)}ms），实际吞吐约 ${Math.round((statsFrames * 1000) / elapsed)}fps`,
               })
               statsFrames = 0
               statsMs = 0
+              statsCdpMs = 0
+              statsWindowAt = 0
             }
             recorder?.push(buf, true)
           }
         } catch { /* 导航瞬间 captureScreenshot 可能失败，下一轮重试 */ }
-        finally { capturing = false; scheduleFrame() }
+        finally { inflightFrames--; scheduleFrame() }
       })()
+      // 立即按帧率节奏排入下一路，让两路抓帧在途重叠（读回/编码流水线）
+      scheduleFrame()
     }
 
     // 串行化帧模式切换：两个订阅事件接连到达时，后一次按最新 viewers 重算。
@@ -1670,6 +1890,96 @@ export async function executeDeviceRun(
         setNetLatency(runId, deviceIdx, s.ms, s.source)
       } finally { samplingNet = false }
     }, 5000))
+
+    // 每 3s 采样页面 rAF 帧率：把「游戏自身渲染帧率」与「抓帧耗时」分开观测
+    let samplingFps = false
+    scope.trackTimer(setInterval(async () => {
+      if (samplingFps || sessionDead || dr.status !== 'running') return
+      samplingFps = true
+      try {
+        const fps = await activeSession.page.evaluate(() => new Promise<number>((resolve) => {
+          let n = 0
+          const t0 = performance.now()
+          const tick = () => {
+            n++
+            const dt = performance.now() - t0
+            if (dt < 1000) requestAnimationFrame(tick)
+            else resolve((n * 1000) / dt)
+          }
+          requestAnimationFrame(tick)
+        }))
+        if (!sessionDead) {
+          emitEvent(run, dr, deviceIdx, {
+            ts: Date.now(), level: 'info', type: 'page_fps',
+            text: `页面渲染帧率：约 ${Math.round(fps)}fps（rAF 采样 1s）`,
+          })
+        }
+      } catch { /* 页面导航/关闭瞬间采样可能失败，忽略 */ }
+      finally { samplingFps = false }
+    }, 3000))
+
+    // GPU/抓帧探针：每 15s 测量一次 CDP 控制往返 + 页内 WebGL 读回/toDataURL 成本，
+    // 用于区分 captureScreenshot 的固定开销到底花在传输、GPU 读回还是截图管线。
+    let probing = false
+    let probeCount = 0
+    scope.trackTimer(setInterval(async () => {
+      if (probing || sessionDead || dr.status !== 'running' || probeCount >= 6) return
+      probing = true
+      probeCount++
+      try {
+        const t0 = Date.now()
+        await session!.captureCdp.send('Runtime.evaluate', { expression: '1+1', returnByValue: true })
+        const cdpRttMs = Date.now() - t0
+        const p = await activeSession.page.evaluate(() => {
+          const c = document.createElement('canvas')
+          c.width = 780
+          c.height = 1688
+          const gl = c.getContext('webgl2', { preserveDrawingBuffer: true }) as WebGL2RenderingContext | null
+          if (!gl) return null
+          const g = gl
+          g.clearColor(0.5, 0.2, 0.8, 1)
+          g.clear(g.COLOR_BUFFER_BIT)
+          g.finish()
+          const ext = g.getExtension('WEBGL_debug_renderer_info')
+          const renderer = ext ? String(g.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : String(g.getParameter(g.RENDERER))
+          const read = (w: number, h: number) => {
+            const buf = new Uint8Array(w * h * 4)
+            const t = performance.now()
+            g.readPixels(0, 0, w, h, g.RGBA, g.UNSIGNED_BYTE, buf)
+            g.finish()
+            return performance.now() - t
+          }
+          const smallReadMs = read(1, 1)
+          const fullReadMs = read(c.width, c.height)
+          const t = performance.now()
+          const url = c.toDataURL('image/jpeg', 0.78)
+          const toDataUrlMs = performance.now() - t
+          return { renderer, smallReadMs, fullReadMs, toDataUrlMs, dataUrlKB: Math.round(url.length / 1024) }
+        })
+        if (p && !sessionDead) {
+          // 并发探针：单次抓帧 vs 两路并发抓帧的总耗时，判断 Chrome 是否能把截图流水线重叠
+          const capOpts = {
+            format: FRAME_FORMAT, quality: FRAME_QUALITY, fromSurface: FRAME_FROM_SURFACE,
+            captureBeyondViewport: false, optimizeForSpeed: true,
+            ...(frameClip ? { clip: frameClip } : {}),
+          }
+          const capT1 = Date.now()
+          await session!.captureCdp.send('Page.captureScreenshot', capOpts)
+          const singleCapMs = Date.now() - capT1
+          const capT2 = Date.now()
+          await Promise.all([
+            session!.captureCdp.send('Page.captureScreenshot', capOpts),
+            session!.captureCdp.send('Page.captureScreenshot', capOpts),
+          ])
+          const doubleCapMs = Date.now() - capT2
+          emitEvent(run, dr, deviceIdx, {
+            ts: Date.now(), level: 'info', type: 'gpu_probe',
+            text: `GPU 探针：CDP 控制往返 ${cdpRttMs}ms｜WebGL 读回 1×1 ${Math.round(p.smallReadMs)}ms、780×1688 ${Math.round(p.fullReadMs)}ms｜toDataURL ${Math.round(p.toDataUrlMs)}ms(${p.dataUrlKB}KB)｜抓帧单发 ${singleCapMs}ms / 双并发 ${doubleCapMs}ms｜renderer=${p.renderer}`,
+          })
+        }
+      } catch { /* 探针失败忽略 */ }
+      finally { probing = false }
+    }, 15000))
 
     const doc = parseYaml(testCase.yaml) as { timeout?: string | number; steps?: Record<string, any>[] }
     const ctx: StepContext = {
