@@ -1,4 +1,4 @@
-import type { RunEvent, DeviceStatus } from '#shared/types'
+import type { RunEvent, DeviceStatus, FrameGeom } from '#shared/types'
 
 /**
  * 订阅单设备实时流：WebSocket 二进制帧（JPEG）→ ImageBitmap → canvas，
@@ -18,6 +18,12 @@ export function useLiveStream(
   const landscape = ref(false)
   /** 是否已收到服务端旋转状态；未收到前使用运行记录里的值 */
   const landscapeSynced = ref(false)
+  /**
+   * 当前帧图像在设备视口里的真实矩形（CSS 像素，主 frame 坐标）：
+   * canvas 帧源只含游戏 iframe 那块 canvas，不是整屏；paint 按它摆位，点击换算才对得上。
+   * null 表示还没收到（按整屏画，等同截图帧）。
+   */
+  const frameGeom = ref<FrameGeom | null>(null)
   const connected = ref(false)
   /** 是否已画出过画面；用于区分「还没收到帧」与「跑完但无画面」 */
   const hasFrame = ref(false)
@@ -59,16 +65,23 @@ export function useLiveStream(
 
   /**
    * 把位图画到 canvas（实时帧与静态兜底图共用）。
-   * 优先用 bitmaprenderer 直接传输位图：3x 大图走 drawImage 会做一次全图拷贝 + GPU 纹理上传，
-   * 操作者浏览器主线程被占用时，滑动/按键事件就会延迟。transferFromImageBitmap 是零拷贝路径。
+   *
+   * 帧不一定是整屏：canvas 帧源只含游戏 iframe 那块 canvas（如 440×841），服务端经
+   * frame_geom 广播它在设备视口里的真实矩形，这里按矩形缩放绘制，不再整屏拉伸；
+   * 截图帧的几何就是整屏，等价铺满。点击换算（toViewportPoint）仍按整屏相对比例，
+   * 画面摆回正确位置后点位自动对齐。
+   *
+   * 统一用 2d 上下文：getContext 只能选一次，而几何会在「整屏截图帧 ↔ iframe 子区域帧」
+   * 间切换，bitmaprenderer 无法按矩形摆位。帧已是 2x（约 880 宽）而非旧 3x，单次
+   * drawImage 缩放成本可接受。
    */
-  let bitmapCtx: ImageBitmapRenderingContext | null = null
   let ctx2d: CanvasRenderingContext2D | null = null
-  function paint(bmp: ImageBitmap) {
+  /** @param fullViewport 静态截图兜底图是整屏 PNG，忽略 frameGeom 直接铺满 */
+  function paint(bmp: ImageBitmap, fullViewport = false) {
     const el = canvas.value
     if (!el) { bmp.close(); return }
     hasFrame.value = true
-    // backing store 尺寸固定：所有帧都缩放铺满同一尺寸，
+    // backing store 尺寸固定：所有帧都摆在同一画布上，
     // 不随帧尺寸重建画布，避免文字闪烁。
     const bs = getBackingSize?.()
     const tw = bs?.width || bmp.width
@@ -77,20 +90,30 @@ export function useLiveStream(
       el.width = tw
       el.height = th
     }
-    if (!bitmapCtx && !ctx2d) {
-      bitmapCtx = el.getContext('bitmaprenderer') || null
-      if (!bitmapCtx) ctx2d = el.getContext('2d')
-    }
-    if (bitmapCtx) {
-      bitmapCtx.transferFromImageBitmap(bmp)
-    } else if (ctx2d) {
-      ctx2d.imageSmoothingEnabled = true
-      ctx2d.imageSmoothingQuality = 'high'
-      ctx2d.drawImage(bmp, 0, 0, tw, th)
-      bmp.close()
+    if (!ctx2d) ctx2d = el.getContext('2d')
+    if (!ctx2d) { bmp.close(); return }
+    ctx2d.imageSmoothingEnabled = true
+    ctx2d.imageSmoothingQuality = 'high'
+    const g = frameGeom.value
+    if (!fullViewport && g && g.vw > 0 && g.vh > 0 && g.w > 0 && g.h > 0) {
+      // 视口尺寸 → backing 像素的缩放比（旋转/DPR 都已反映在 tw/th 与 g.vw/vh 里）
+      const sx = tw / g.vw
+      const sy = th / g.vh
+      const dx = g.x * sx
+      const dy = g.y * sy
+      const dw = g.w * sx
+      const dh = g.h * sy
+      const subRect = dx > 0.5 || dy > 0.5 || dw < tw - 0.5 || dh < th - 0.5
+      if (subRect) {
+        // 非整屏（canvas 只覆盖 iframe 区域）：清底，避免旧帧残留在区域外形成拖影
+        ctx2d.fillStyle = '#0b0d10'
+        ctx2d.fillRect(0, 0, tw, th)
+      }
+      ctx2d.drawImage(bmp, dx, dy, dw, dh)
     } else {
-      bmp.close()
+      ctx2d.drawImage(bmp, 0, 0, tw, th)
     }
+    bmp.close()
   }
 
   /**
@@ -126,7 +149,7 @@ export function useLiveStream(
     img.onload = () => {
       createImageBitmap(img).then((bmp) => {
         if (seq !== paintSeq) { bmp.close(); return }
-        paint(bmp)
+        paint(bmp, true)
       }).catch(() => {})
     }
     img.src = url
@@ -158,6 +181,10 @@ export function useLiveStream(
             landscape.value = !!msg.landscape
             landscapeSynced.value = true
           }
+          // 帧几何（canvas 帧只含 iframe 区域时给出真实矩形；截图帧为整屏）
+          if (msg.type === 'frame_geom' && msg.geom) {
+            frameGeom.value = msg.geom as FrameGeom
+          }
           if (msg.type === 'takeover_result') settleTakeover(msg.requestId, msg.ok ? undefined : (msg.error || '操作失败'), msg.key, msg.text)
           if (msg.type === 'command_result') settleCommand(msg.requestId, msg.ok ? undefined : (msg.error || '命令执行失败'), msg.text)
         } catch { /* 忽略非 JSON 控制消息 */ }
@@ -180,6 +207,7 @@ export function useLiveStream(
     hasFrame.value = false
     netLatency.value = null
     netLatencySource.value = 'none'
+    frameGeom.value = null
     for (const requestId of [...pendingTakeovers.keys()]) settleTakeover(requestId, '连接已断开')
     for (const requestId of [...pendingCommands.keys()]) settleCommand(requestId, '连接已断开')
   }
@@ -291,7 +319,7 @@ export function useLiveStream(
   onUnmounted(disconnect)
   watch([runId, deviceIdx], connect)
 
-  return { canvas, events, status, landscape, landscapeSynced, connected, hasFrame, netLatency, netLatencySource, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
+  return { canvas, events, status, landscape, landscapeSynced, frameGeom, connected, hasFrame, netLatency, netLatencySource, sendTakeover, sendNetwork, sendRotate, sendCapture, sendCopy, sendCommand, finish, connect, disconnect, drawStill }
 }
 
 /** 设备窗口命令按钮配置（全局共享一次请求，表达式不下发到前端） */

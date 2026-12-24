@@ -240,8 +240,24 @@ export type WsClientMessage =
   /** 用户手动结束某台设备的测试（配合 DSL manual 步骤，时间由用户掌控） */
   | { type: 'finish'; runId: string; deviceIdx: number }
 
+/**
+ * 当前帧图像在设备视口里的真实矩形（CSS 像素，主 frame 坐标系）。
+ * 页内 canvas 源只包含游戏 iframe 那块 canvas（如 440×841），不是整屏；
+ * 前端据此把帧画到正确位置，并把点击按视口坐标换算回设备，避免整屏拉伸导致点位偏移。
+ * vw/vh 是测量时主 frame 的 innerWidth/innerHeight（旋转/缩放后按此归一化）。
+ */
+export interface FrameGeom {
+  x: number
+  y: number
+  w: number
+  h: number
+  vw: number
+  vh: number
+}
+
 /** WebSocket 服务端 → 客户端消息（控制类；帧为二进制直发） */
 export type WsServerMessage =
+  | { type: 'frame_geom'; runId: string; deviceIdx: number; geom: FrameGeom }
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
   | { type: 'rotation'; runId: string; deviceIdx: number; landscape: boolean }

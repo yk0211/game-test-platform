@@ -2,7 +2,7 @@ import type { WsClientMessage, WsServerMessage, UserPublic } from '#shared/types
 import { publishFinish } from '../../utils/finish-signal'
 import { userFromCookieHeader } from '../../utils/auth'
 import { getRunForUser, getRunInternal } from '../../utils/store'
-import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer, netLatencyTopic, getNetLatency } from '../../utils/bus'
+import { eventTopic, rotationTopic, takeoverResultTopic, commandTopic, commandResultTopic, addViewer, removeViewer, addConsoleViewer, removeConsoleViewer, netLatencyTopic, getNetLatency, frameGeomTopic, getFrameGeom } from '../../utils/bus'
 import type { TopicPayloadMap } from '../../utils/bus'
 import { getConsoleHistory } from '../../utils/console-buffer'
 import { getLastFrame } from '../../utils/frame-cache'
@@ -23,6 +23,12 @@ function canAccess(peer: any, runId: string): boolean {
 function sendRotation(peer: any, runId: string, deviceIdx: number): void {
   const landscape = !!getRunInternal(runId)?.devices[deviceIdx]?.landscape
   peer.send(JSON.stringify({ type: 'rotation', runId, deviceIdx, landscape } as WsServerMessage))
+}
+
+/** 补发当前帧几何：canvas 帧可能只覆盖游戏 iframe 区域，前端要靠它摆正画面与点击坐标 */
+function sendFrameGeom(peer: any, runId: string, deviceIdx: number): void {
+  const geom = getFrameGeom(runId, deviceIdx)
+  if (geom) peer.send(JSON.stringify({ type: 'frame_geom', runId, deviceIdx, geom } as WsServerMessage))
 }
 
 /**
@@ -135,9 +141,11 @@ export default defineWebSocketHandler({
       const prev = subsOf(peer)
       if (prev.runId === msg.runId && prev.deviceIdx === msg.deviceIdx) {
         // 同一路重复订阅：只重发末帧，避免计数先减后加造成帧策略来回抖动
+        // （先补发几何/旋转，前端拿到末帧时坐标系已就位）
+        sendRotation(peer, msg.runId, msg.deviceIdx)
+        sendFrameGeom(peer, msg.runId, msg.deviceIdx)
         const sameLast = getLastFrame(msg.runId, msg.deviceIdx)
         if (sameLast) peer.send(sameLast)
-        sendRotation(peer, msg.runId, msg.deviceIdx)
         peer.send(JSON.stringify({ type: 'subscribed', runId: msg.runId, deviceIdx: msg.deviceIdx } as WsServerMessage))
         return
       }
@@ -146,6 +154,8 @@ export default defineWebSocketHandler({
       on(peer, frameTopic(msg.runId, msg.deviceIdx), (frame: Buffer) => peer.send(frame))
       // 1b. 回放末帧：新订阅者（含运行结束后打开、切回 tab）立即拿到最后一帧，
       //     不再因纯实时流不重放而黑屏。注册监听后再发，随后若有新帧会自然覆盖。
+      //     先补发帧几何再发末帧：前端拿到首帧时就能按正确矩形绘制（否则首帧按整屏拉伸）。
+      sendFrameGeom(peer, msg.runId, msg.deviceIdx)
       const last = getLastFrame(msg.runId, msg.deviceIdx)
       if (last) peer.send(last)
       // 1c. 网络延迟：定时采样，新订阅者立即拿到最近一次值
@@ -154,6 +164,10 @@ export default defineWebSocketHandler({
       })
       const lastNet = getNetLatency(msg.runId, msg.deviceIdx)
       if (lastNet) peer.send(JSON.stringify({ type: 'net_latency', ...lastNet } as WsServerMessage))
+      // 1d. 帧几何变化：canvas 源帧只含游戏 iframe 区域时，前端据此把帧摆到视口正确位置
+      on(peer, frameGeomTopic(msg.runId, msg.deviceIdx), (payload: TopicPayloadMap['frameGeom']) => {
+        peer.send(JSON.stringify({ type: 'frame_geom', runId: msg.runId, deviceIdx: msg.deviceIdx, geom: payload.geom } as WsServerMessage))
+      })
       // 2. 事件：JSON
       on(peer, eventTopic(msg.runId), (payload: TopicPayloadMap['event']) => {
         if (payload.deviceIdx !== msg.deviceIdx) return

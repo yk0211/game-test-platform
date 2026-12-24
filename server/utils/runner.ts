@@ -8,7 +8,7 @@ import { FrameRecorder } from './recorder'
 import { broadcastFrame, frameHash } from './frame-cache'
 import { installSharedHttpCache } from './http-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
-import { bus, emitTopic, onTopic, offTopic, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, consoleViewerCount, setNetLatency } from './bus'
+import { bus, emitTopic, onTopic, offTopic, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, consoleViewerCount, setNetLatency, setFrameGeom } from './bus'
 import { pushConsole } from './console-buffer'
 import { findDeviceCommand, type DeviceCommand } from './device-commands'
 import { findBusinessAction } from './business-actions'
@@ -16,7 +16,7 @@ import { waitFinish } from './finish-signal'
 import { getGamesForUser, getCasesForUser, getRunInternal, saveRun } from './store'
 import { artifactKey, putObject } from './s3'
 import { RunScope } from './run-scope'
-import type { BusinessAction, DeviceProfile, DeviceRun, RunEvent, RunRecord, RunVariables, WsClientMessage } from '#shared/types'
+import type { BusinessAction, DeviceProfile, DeviceRun, FrameGeom, RunEvent, RunRecord, RunVariables, WsClientMessage } from '#shared/types'
 
 const cfg = useRuntimeConfig()
 
@@ -64,6 +64,13 @@ const SPARSE_FPS = Math.max(1, Number(cfg.sparseFps) || 2)
 const MAX_FRAME_FPS = Math.max(FRAME_FPS, Number(cfg.maxFrameFps) || 12)
 /** 画面静止时降到该保底帧率，避免突然变化后要等太久才抓到第一帧 */
 const MIN_FRAME_FPS = SPARSE_FPS
+/**
+ * 页内 canvas 取帧的帧率上限（NUXT_CANVAS_MAX_FPS）：
+ * toBlob 编码已在后台线程，但每帧仍有快照拷贝 + base64 序列化/回传，给游戏线程留余量。
+ */
+const CANVAS_MAX_FPS = Math.max(1, Number((cfg as any).canvasMaxFps) || 30)
+/** canvas 取帧在途上限（NUXT_CANVAS_INFLIGHT）：toBlob 已异步编码，双并发可把单路 ~30fps 提到 ~45fps */
+const CANVAS_INFLIGHT = Math.min(4, Math.max(1, Number((cfg as any).canvasInflight) || 1))
 
 /** 从 Chrome 池租用一个隔离 Context，并按设备画像做模拟。 */
 async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Promise<Session> {
@@ -270,10 +277,14 @@ async function runConfiguredCommand(
  */
 type InputKind = 'touch' | 'drag' | 'key'
 const inputActivity = new Map<string, { at: number; quiet: number; kind: InputKind }>()
-const TOUCH_QUIET_MS = 800
+/**
+ * 按下保护窗口。原为 800ms：抓帧占输入队列时怕拖长手势；现在 canvas 抓帧异步且不占输入队列，
+ * 800ms 只会让「点击/长按」期间画面停更再跳变，看起来就是点击卡顿，故压到 150ms。
+ */
+const TOUCH_QUIET_MS = 150
 const KEY_QUIET_MS = 120
 /** 手势补帧目标上限：跟随配置的最大帧率，不为了跟手把编码队列打满 */
-const GESTURE_FRAME_FPS = 8
+const GESTURE_FRAME_FPS = 20
 
 /** 每设备一条输入串行队列的 key：只保证 drag 的 start/move/end 顺序，不再混入截图。 */
 const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
@@ -309,6 +320,110 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   const touchPoints = () => Array.from(activeTouches.entries()).map(([id, p]) => ({
     id, x: p.x, y: p.y, radiusX: 2, radiusY: 2, force: 1,
   }))
+
+  /** 输入下发异常播报（原来 catch 里静默吞掉，CDP 拒收输入时外面完全看不出来） */
+  let lastInputErrorAt = 0
+  const reportInputError = (where: string, e: any) => {
+    const now = Date.now()
+    if (now - lastInputErrorAt < 3000) return
+    lastInputErrorAt = now
+    emitEvent(run, dr, deviceIdx, {
+      ts: now, level: 'warn', type: 'input_error',
+      text: `输入下发失败（${where}）：${String((e && e.message) || e)}`,
+    })
+  }
+
+  // 点击落点探测：确认点击坐标最上层元素是不是 canvas、有没有 DOM 覆盖层
+  // （canvas 抓帧只广播 canvas 像素，DOM 覆盖层不会出现在画面里却会吃掉点击，看起来就是「按钮点不动」）
+  // 同时读取每个 frame 的输入事件计数（判断 CDP 触摸是否送达该 frame、click 是否被合成），
+  // 并在 350ms 后对比 DOM 快照（判断点击是否引发了 canvas 看不到的 DOM 弹窗/遮罩/toast）。
+  let clickProbeCount = 0
+  let lastClickProbeAt = 0
+  const shortUrl = (u: string) => (u.replace(/^https?:\/\//, '').split('?')[0].slice(0, 50) || 'about:blank')
+  /** 主 frame DOM 摘要：元素总数 + 可见 fixed/sticky 大层（弹窗/遮罩/toast 多为 fixed） */
+  const domSummary = async (): Promise<{ total: number; fixed: string[] } | null> => {
+    try {
+      const res = await session.page.evaluate(() => {
+        const all = document.querySelectorAll('body *')
+        const fixed: string[] = []
+        for (const el of Array.from(all)) {
+          const cs = getComputedStyle(el)
+          if (cs.position !== 'fixed' && cs.position !== 'sticky') continue
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) continue
+          const r = el.getBoundingClientRect()
+          if (r.width * r.height < innerWidth * innerHeight * 0.08) continue
+          const cls = typeof el.className === 'string' && el.className.trim()
+            ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''
+          const one = `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}${cls}(${Math.round(r.width)}x${Math.round(r.height)})`
+          if (!fixed.includes(one)) fixed.push(one)
+          if (fixed.length >= 4) break
+        }
+        return { total: all.length, fixed }
+      })
+      return (res as { total: number; fixed: string[] }) || null
+    } catch { return null }
+  }
+  async function probeClick(x: number, y: number, kind: string) {
+    if (clickProbeCount >= 24 || Date.now() - lastClickProbeAt < 600) return
+    lastClickProbeAt = Date.now()
+    clickProbeCount++
+    const parts: string[] = []
+    for (const frame of session.page.frames()) {
+      try {
+        // elementsFromPoint 用的是 frame 自身视口坐标：iframe 里的元素要减去 iframe 在主视口的偏移
+        let lx = x
+        let ly = y
+        if (frame !== session.page.mainFrame()) {
+          try {
+            const fe = await frame.frameElement()
+            const bb = await fe.boundingBox()
+            await fe.dispose?.().catch(() => {})
+            if (bb) { lx = x - bb.x; ly = y - bb.y }
+          } catch { /* 已卸载/取不到偏移：仍按主视口坐标探测 */ }
+        }
+        const r = await frame.evaluate(([px, py]: [number, number]) => {
+          const ip = (window as any).__gtInputProbe?.()
+          const evtNote = ip
+            ? ` 事件[ts=${ip.touchstart} tm=${ip.touchmove} te=${ip.touchend} ${ip.touchcancel ? `tc=${ip.touchcancel} ` : ''}pd=${ip.pointerdown} pu=${ip.pointerup} md=${ip.mousedown} mu=${ip.mouseup} click=${ip.click}${ip.last ? ` last=${ip.last}` : ''}]`
+            : ''
+          const list = document.elementsFromPoint(px, py) || []
+          if (!list.length) return ip ? { chain: '', covers: 0, hit: '', evtNote } : null
+          const desc = (e: Element) => {
+            const tag = e.tagName.toLowerCase()
+            const id = e.id ? '#' + e.id : ''
+            const cls = typeof (e as any).className === 'string' && (e as any).className.trim()
+              ? '.' + (e as any).className.trim().split(/\s+/).slice(0, 2).join('.') : ''
+            return tag + id + cls
+          }
+          const top = list[0] as HTMLElement
+          const rect = top.getBoundingClientRect?.()
+          const covers = rect ? Math.round((rect.width * rect.height) / Math.max(1, window.innerWidth * window.innerHeight) * 100) : 0
+          const clickable = top.closest?.('button,a,[role=button],input,select,textarea,label') as HTMLElement | null
+          const hit = clickable ? desc(clickable) : ''
+          return { chain: list.slice(0, 3).map(desc).join(' > '), covers, hit, evtNote }
+        }, [lx, ly] as [number, number]) as { chain: string; covers: number; hit: string; evtNote: string } | null
+        if (r) parts.push(`${shortUrl(frame.url())} [${r.chain} 覆盖${r.covers}%${r.hit ? ` 命中=${r.hit}` : ''}${r.evtNote}]`)
+      } catch { /* 跨域/已卸载 frame 跳过 */ }
+    }
+    if (!parts.length) return
+    const before = await domSummary()
+    emitEvent(run, dr, deviceIdx, {
+      ts: Date.now(), level: 'info', type: 'click_probe',
+      text: `点击落点探测 (${Math.round(x)},${Math.round(y)} ${kind})：${parts.join(' | ')}${before ? ` ｜ DOM 元素=${before.total} fixed=${before.fixed.length}` : ''}`,
+    })
+    // 350ms 后对比 DOM：点击是否引发了 canvas 帧源看不到的 DOM 变化（弹窗/遮罩/toast）
+    setTimeout(() => {
+      void domSummary().then((after) => {
+        if (!after) return
+        const added = before ? after.total - before.total : 0
+        const fixedAdded = after.fixed.filter(f => !(before?.fixed || []).includes(f))
+        emitEvent(run, dr, deviceIdx, {
+          ts: Date.now(), level: 'info', type: 'click_probe',
+          text: `点击后 DOM（${Math.round(x)},${Math.round(y)}）：元素 ${before ? before.total : '?'}→${after.total}${added ? ` (${added > 0 ? '+' : ''}${added})` : ''} ｜ fixed 层 ${fixedAdded.length ? fixedAdded.join(', ') : '无变化'}`,
+        })
+      })
+    }, 350)
+  }
 
   /**
    * 触摸事件单独走一条串行链：touchStart/move/end 必须按到达顺序被渲染进程消费。
@@ -352,7 +467,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     touchChain = touchChain.then(async () => {
       for (const [pointerId, p] of moves) await dragMove(pointerId, p.x, p.y)
       await task()
-    }).catch(() => {})
+    }).catch((e) => { reportInputError('touchChain', e) })
   }
 
   /**
@@ -397,7 +512,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         }).catch(() => { /* 单条失败不中断后续按键 */ })
       } else {
         // 触控/点击：直接下发，CDP 同 session 保序，不等待往返
-        void Promise.resolve(job.run()).catch(() => { /* 单条失败不影响其它输入 */ })
+        void Promise.resolve(job.run()).catch((e) => { reportInputError('dispatch', e) })
       }
     }
   }
@@ -470,14 +585,19 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
   }
 
   /** 抬起：触屏移除触点并发 touchEnd（带剩余触点）；非触屏释放鼠标 */
-  async function dragEnd(pointerId: number) {
+  async function dragEnd(pointerId: number, x?: number, y?: number) {
     if (deviceHasTouch) {
+      const pos = activeTouches.get(pointerId)
       if (!activeTouches.delete(pointerId)) return
       await session.cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: touchPoints() })
+      const px = pos?.x ?? x
+      const py = pos?.y ?? y
+      if (px !== undefined && py !== undefined) void probeClick(px, py, 'touchEnd')
     } else {
       if (!mouseDragging) return
       mouseDragging = false
       await session.page.mouse.up()
+      if (x !== undefined && y !== undefined) void probeClick(x, y, 'mouseUp')
     }
   }
 
@@ -819,7 +939,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     } else if (msg.action === 'dragEnd' && msg.pointerId !== undefined) {
       dispatchInput(msg.action, {
         run: () => queueTouchTask(async () => {
-          await dragEnd(msg.pointerId!)
+          await dragEnd(msg.pointerId!, msg.x, msg.y)
           markInput(run.id, deviceIdx, 'key')
           kickFrameAfterKey()
         }),
@@ -839,7 +959,12 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         },
       })
     } else if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
-      dispatchInput(msg.action, { run: () => tapAt(session.page, deviceHasTouch, msg.x!, msg.y!) })
+      dispatchInput(msg.action, {
+        run: async () => {
+          await tapAt(session.page, deviceHasTouch, msg.x!, msg.y!)
+          void probeClick(msg.x!, msg.y!, 'tap')
+        },
+      })
     } else if (msg.action === 'swipe'
       && msg.fromX !== undefined && msg.fromY !== undefined
       && msg.toX !== undefined && msg.toY !== undefined) {
@@ -1490,6 +1615,16 @@ export async function executeDeviceRun(
     scope.onDispose(session.onFatal(reason => markDead(reason)))
     session.context.on('close', () => markDead('页面上下文关闭'))
     session.page.on('close', () => markDead('页面关闭'))
+    // 点击「Play」等按钮可能通过 window.open / target=_blank 打开新标签页：游戏在新标签里，
+    // 当前页面自然完全不变（前景画面还是列表页，表现为「按钮点了没反应」）。这里显式记录。
+    session.context.on('page', (p) => {
+      if (p === session!.page) return
+      if (sessionDead) return
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'warn', type: 'page_popup',
+        text: `检测到新标签页：${p.url() || '(about:blank)'}（新窗口未接管帧/输入，若这是点击触发说明游戏开在了新标签页）`,
+      })
+    })
 
     /**
      * 递归 setTimeout 安排下一次抓帧发起：按当前自适应帧率控制节奏；
@@ -1508,7 +1643,9 @@ export async function executeDeviceRun(
      */
     inputFrameKickers.set(inputKey(runId, deviceIdx), () => {
       if (sessionDead || frameMode === 'paused') return
-      currentFps = Math.max(currentFps, FRAME_FPS)
+      // 输入后直接拉满当前帧源上限：原来只拉到 FRAME_FPS(10)，点击触发的短动画
+      // 前半段仍按 10fps 抓，看起来就是点击卡顿
+      currentFps = Math.max(currentFps, fpsCap())
       sameFrames = 0
       stopFrameTimer()
       frameTimer = scope.trackTimer(setTimeout(grabFrame, KEY_QUIET_MS + 20))
@@ -1521,7 +1658,7 @@ export async function executeDeviceRun(
      */
     gestureFrameKickers.set(inputKey(runId, deviceIdx), () => {
       if (sessionDead || frameMode === 'paused') return
-      currentFps = Math.max(currentFps, Math.min(MAX_FRAME_FPS, GESTURE_FRAME_FPS))
+      currentFps = Math.max(currentFps, Math.min(fpsCap(), GESTURE_FRAME_FPS))
       sameFrames = 0
       scheduleFrame()
     })
@@ -1541,20 +1678,100 @@ export async function executeDeviceRun(
       sample?: string
       tags?: { img?: number; video?: number; svg?: number; div?: number; iframe?: number }
       reason?: string
+      /** 取帧编码路径：worker=Blob Worker+OffscreenCanvas 后台编码；blob=toBlob 异步编码；dataurl=同步降级（会卡游戏线程） */
+      via?: string
+      /** 页内 Worker 状态：ok=生效；否则为不可用原因（CSP 拦截 / createImageBitmap 失败 / 超时等） */
+      wdiag?: string
+      /** canvas 在所在 frame 内的 CSS 矩形（仅 ok 时返回），用于换算主视口里的真实位置 */
+      rect?: { x: number; y: number; w: number; h: number }
+      /** 所在 frame 的视口尺寸（仅 ok 时返回） */
+      vp?: { vw: number; vh: number }
+      /** 取到本帧的 frame（内部字段，不落日志），供几何换算取 iframe 偏移 */
+      frame?: any
     }
     let useScreenshotSource = FRAME_SOURCE === 'screenshot'
     let canvasFailStreak = 0
     let canvasRetryAt = 0
     let canvasSizeNote = ''
+    let canvasSyncHits = 0
+    let canvasVia = ''
+    let canvasWorkerDiagLogged = ''
     let canvasTarget: any = null
     let lastCanvasProbeAt = 0
     let canvasDiagAt = 0
     const CANVAS_RETRY_MS = 60_000
     /** 未定位到 canvas 时的全量探测最小间隔：探测一次较贵（遍历全部 frame），不能用抓帧频率去扫 */
     const CANVAS_PROBE_MS = 2_000
-    // canvas 取帧的 toDataURL 编码在页面主线程同步执行：多路并发只会让多份编码在主线程排队，
-    // 反而拖垮游戏渲染，因此已定位到 canvas 时在途上限压到 1；走截图兜底时恢复多路并发。
-    const inflightLimit = () => (useScreenshotSource || !canvasTarget ? FRAME_INFLIGHT : 1)
+    // canvas 取帧（toBlob 异步编码）时给游戏线程留余量：上限压到 CANVAS_MAX_FPS；截图兜底用全局上限
+    const fpsCap = () => (useScreenshotSource ? MAX_FRAME_FPS : Math.min(MAX_FRAME_FPS, CANVAS_MAX_FPS))
+    // canvas 取帧编码已异步（toBlob/Worker），允许少量并发把吞吐拉到 40fps+；
+    // 走截图兜底时用 FRAME_INFLIGHT。未定位到 canvas 时都走截图兜底。
+    const inflightLimit = () => (useScreenshotSource || !canvasTarget ? FRAME_INFLIGHT : CANVAS_INFLIGHT)
+
+    /**
+     * 帧几何同步：canvas 源抓到的帧只含游戏 iframe 那块 canvas（实测 440×841，视口是 440×956），
+     * 并不覆盖整屏。这里把 canvas 矩形换算到主 frame 视口坐标并广播给前端，前端据此把帧画到
+     * 正确位置（画面不再拉伸，点击坐标随之对齐）；截图源/无法换算时按整屏广播。
+     */
+    let canvasOffsetCache: { frame: any; key: string; x: number; y: number } | null = null
+    let mainVpCache = { at: 0, vw: 0, vh: 0 }
+    let lastGeomKey = ''
+    let geomChain: Promise<void> = Promise.resolve()
+    const mainViewport = async (): Promise<{ vw: number; vh: number } | null> => {
+      if (mainVpCache.vw > 0 && Date.now() - mainVpCache.at < 1000) return mainVpCache
+      try {
+        const r = await session!.page.evaluate(() => ({ vw: window.innerWidth, vh: window.innerHeight })) as { vw: number; vh: number }
+        if (r && r.vw > 0 && r.vh > 0) mainVpCache = { at: Date.now(), vw: r.vw, vh: r.vh }
+      } catch { /* 导航瞬间 evaluate 失败，沿用旧值 */ }
+      return mainVpCache.vw > 0 ? mainVpCache : null
+    }
+    const syncFrameGeom = async (source: 'canvas' | 'screenshot', grab?: CanvasGrab): Promise<void> => {
+      const mv = await mainViewport()
+      if (!mv || sessionDead) return
+      let geom: FrameGeom
+      if (source === 'canvas' && grab?.rect && grab?.vp && grab.frame) {
+        const frame = grab.frame
+        const rc = grab.rect
+        let ox = 0
+        let oy = 0
+        if (frame !== session!.page.mainFrame()) {
+          // 跨域 iframe 也能取到 iframe 元素；boundingBox 坐标相对主 frame 视口
+          const key = `${grab.vp.vw}x${grab.vp.vh}:${Math.round(rc.x)},${Math.round(rc.y)},${Math.round(rc.w)},${Math.round(rc.h)}:${mv.vw}x${mv.vh}`
+          if (!canvasOffsetCache || canvasOffsetCache.frame !== frame || canvasOffsetCache.key !== key) {
+            let x = 0
+            let y = 0
+            try {
+              const el = await frame.frameElement()
+              const bb = await el.boundingBox()
+              await el.dispose?.().catch(() => {})
+              if (bb) { x = bb.x; y = bb.y }
+            } catch { /* 取不到偏移时退回整屏相对坐标（旧行为） */ }
+            canvasOffsetCache = { frame, key, x, y }
+          }
+          if (canvasOffsetCache && canvasOffsetCache.frame === frame) {
+            ox = canvasOffsetCache.x
+            oy = canvasOffsetCache.y
+          }
+        }
+        geom = { x: ox + rc.x, y: oy + rc.y, w: rc.w, h: rc.h, vw: mv.vw, vh: mv.vh }
+      } else {
+        geom = { x: 0, y: 0, w: mv.vw, h: mv.vh, vw: mv.vw, vh: mv.vh }
+      }
+      const key = `${Math.round(geom.x)},${Math.round(geom.y)},${Math.round(geom.w)},${Math.round(geom.h)}@${geom.vw}x${geom.vh}`
+      if (key === lastGeomKey) return
+      lastGeomKey = key
+      setFrameGeom(run.id, deviceIdx, geom)
+      // 几何变化打一条日志（切帧源/布局变化时才出现），方便对照点击偏移是否已对齐
+      emitEvent(run, dr, deviceIdx, {
+        ts: Date.now(), level: 'info', type: 'frame_source',
+        text: `帧几何：${Math.round(geom.w)}×${Math.round(geom.h)} @ (${Math.round(geom.x)},${Math.round(geom.y)}) / 视口 ${geom.vw}×${geom.vh}（${source}）`,
+      })
+    }
+    /** 串行排队：通常只是一次内存比较，几何变化时才查 iframe 偏移并广播 */
+    const enqueueFrameGeom = (source: 'canvas' | 'screenshot', grab?: CanvasGrab): Promise<void> => {
+      geomChain = geomChain.then(() => syncFrameGeom(source, grab)).catch(() => {})
+      return geomChain
+    }
 
     const SHORT_URL = (u: string) => (u.replace(/^https?:\/\//, '').split('?')[0].slice(0, 60) || 'about:blank')
 
@@ -1567,7 +1784,7 @@ export async function executeDeviceRun(
       if (!page) return { status: 'no-canvas', reason: 'no page' }
       const mime = FRAME_FORMAT === 'png' ? 'image/png' : FRAME_FORMAT === 'webp' ? 'image/webp' : 'image/jpeg'
       const quality = mime === 'image/png' ? undefined : FRAME_QUALITY / 100
-      const evalFrame = async (frame: any, timeoutMs = 1200): Promise<{ r: CanvasGrab; ms: number; err?: string }> => {
+      const evalFrame = async (frame: any, timeoutMs = 3500): Promise<{ r: CanvasGrab; ms: number; err?: string }> => {
         const t0 = Date.now()
         let timer: any
         try {
@@ -1579,10 +1796,15 @@ export async function executeDeviceRun(
             new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`evaluate timeout ${timeoutMs}ms`)), timeoutMs) }),
           ]) as any
           clearTimeout(timer)
-          // 兼容两种返回：新版结构化对象 / 旧版纯 base64 字符串
+          // 兼容三种返回：新版结构化对象 { status, data } / 旧版纯 base64 字符串 / 过渡版字段名 b64
+          const rawRes: any = res
+          const dataStr = typeof rawRes?.data === 'string'
+            ? rawRes.data
+            : (typeof rawRes?.b64 === 'string' ? rawRes.b64 : undefined)
           const r: CanvasGrab = typeof res === 'string'
             ? { status: 'ok', data: res }
-            : (res && typeof res === 'object' ? res : { status: 'no-canvas' })
+            : (rawRes && typeof rawRes === 'object' ? { ...rawRes, data: dataStr } : { status: 'no-canvas' })
+          if (r.status === 'ok' && !r.data) { r.status = 'error'; r.reason = 'ok 状态但缺少 data 字段' }
           return { r, ms: Date.now() - t0 }
         } catch (e: any) {
           clearTimeout(timer)
@@ -1596,8 +1818,8 @@ export async function executeDeviceRun(
         if (canvasTarget.isDetached?.()) {
           canvasTarget = null
         } else {
-          const { r } = await evalFrame(canvasTarget)
-          if (usable(r)) return r
+        const { r } = await evalFrame(canvasTarget)
+        if (usable(r)) return { ...r, frame: canvasTarget }
           if (r.status === 'blank' || r.status === 'error') return r
           // frame 已重载/页面跳转：重新全量探测（立即，不受限流）
           canvasTarget = null
@@ -1623,13 +1845,13 @@ export async function executeDeviceRun(
         const url = SHORT_URL(frame.url())
         const extra = r.count !== undefined
           ? ` canvas=${r.count}${r.sample ? ` [${r.sample}]` : ''}${r.tags ? ` img=${r.tags.img} svg=${r.tags.svg} video=${r.tags.video} iframe=${r.tags.iframe}` : ''}`
-          : ''
+          : (r.status === 'ok' ? ` ${r.w}x${r.h} ${r.data?.length || 0}b` : '')
         const errNote = r.status === 'frame-error' && r.reason ? ` (${r.reason.slice(0, 80)})` : ''
         timed.push(`${url} ${r.status}${extra}${errNote}${ms >= 100 ? ` ${ms}ms` : ''}`)
       }
       if (bestFrame) {
         canvasTarget = bestFrame
-        return best
+        return { ...best, frame: bestFrame }
       }
       // 探测诊断：最多每 15s 上报一次，用来确认为什么找不到 canvas（frames 列表 / 标签计数 / 耗时）
       if (now - canvasDiagAt > 15_000) {
@@ -1668,6 +1890,7 @@ export async function executeDeviceRun(
         canvasFailStreak = 0
         canvasRetryAt = 0
         canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
+        canvasVia = grab.via || ''
         emitEvent(run, dr, deviceIdx, {
           ts: Date.now(), level: 'info', type: 'frame_source',
           text: `页内 canvas 取帧已恢复${canvasSizeNote}`,
@@ -1704,13 +1927,29 @@ export async function executeDeviceRun(
           let data: string | undefined
           // 本帧实际帧源：canvas 探测不到时即使未回退，该帧也是截图兜底，诊断文案要如实反映
           let actualSource: 'canvas' | 'screenshot' = 'screenshot'
+          /** 本帧 canvas 抓取结果（仅 canvas 源成功时有值），供帧几何换算用 */
+          let geomGrab: CanvasGrab | undefined
           if (!useScreenshotSource) {
             const grab = await grabCanvasData()
             data = grab.data
             if (data) {
               actualSource = 'canvas'
+              geomGrab = grab
               canvasFailStreak = 0
               canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
+              canvasVia = grab.via || ''
+              if (grab.via === 'dataurl') canvasSyncHits++
+              // Worker 状态变化时播报一次（ok=生效；否则给出不可用原因，用来判断是不是 iframe CSP 拦截）
+              if (grab.wdiag && grab.wdiag !== canvasWorkerDiagLogged) {
+                canvasWorkerDiagLogged = grab.wdiag
+                const ok = grab.via === 'worker'
+                emitEvent(run, dr, deviceIdx, {
+                  ts: Date.now(), level: ok ? 'info' : 'warn', type: 'frame_source',
+                  text: ok
+                    ? 'canvas Worker 生效：JPEG 编码/转码都在 Worker 线程（OffscreenCanvas）'
+                    : `canvas Worker 未生效（${grab.wdiag}），退回 ${grab.via === 'blob' ? 'toBlob' : '同步 toDataURL'} 编码`,
+                })
+              }
             } else if (grab.status === 'blank' || grab.status === 'error') {
               // canvas 存在但取不到有效像素：跨域污染 / 空白画面，连续 3 次回退截屏
               if (++canvasFailStreak >= 3) {
@@ -1723,7 +1962,7 @@ export async function executeDeviceRun(
             // 回退冷却期满：单路重试 canvas，成功即恢复（避免跨域污染这类一次性误判永久锁死）
             const grab = await retryCanvasSource()
             data = grab?.data
-            if (data) actualSource = 'canvas'
+            if (data) { actualSource = 'canvas'; geomGrab = grab || undefined }
           }
           if (!data) {
             const shot = await captureCdp.send('Page.captureScreenshot', {
@@ -1741,6 +1980,9 @@ export async function executeDeviceRun(
             // 并发抓帧可能后发先至：只应用序号更新的一帧，旧帧直接丢弃
             if (seq <= lastAppliedSeq) return
             lastAppliedSeq = seq
+            // 帧几何同步：canvas 帧矩形变化 / 切帧源时广播给前端，修正整屏拉伸与点击坐标偏移
+            // （排在本帧广播之前 await，保证前端拿到首帧时几何已就位）
+            await enqueueFrameGeom(actualSource, geomGrab)
             const buf = Buffer.from(data, 'base64')
             // 内容变化驱动：连续 3 帧一致视为静止并降频，任一帧不同立刻升频。
             // 以画面实际变化为准，游戏渲染 60fps 但画面静止时不会白抓。
@@ -1748,8 +1990,12 @@ export async function executeDeviceRun(
             if (h === lastFrameHash) {
               if (++sameFrames >= 3) currentFps = Math.max(MIN_FRAME_FPS, currentFps / 1.5)
             } else {
+              // 画面从静止（低频）恢复变化（典型：点击触发游戏动画）：直接跳到上限。
+              // 原来按 1.5x 逐帧爬升，2fps 起步要 7 帧（间隔越来越短也 > 1s）才回满速，界面看起来就是点击后卡顿/跳帧。
+              const cap = frameMode === 'active' ? fpsCap() : SPARSE_FPS
+              const wasIdle = currentFps <= (frameMode === 'active' ? FRAME_FPS : SPARSE_FPS)
               sameFrames = 0
-              currentFps = Math.min(frameMode === 'active' ? MAX_FRAME_FPS : SPARSE_FPS, currentFps * 1.5)
+              currentFps = Math.min(cap, wasIdle ? cap : currentFps * 1.5)
             }
             lastFrameHash = h
             captureMs = Date.now() - startedAt
@@ -1759,14 +2005,17 @@ export async function executeDeviceRun(
             statsCdpMs += cdpMs
             if (statsFrames >= 20) {
               const elapsed = Math.max(1, Date.now() - statsWindowAt)
+              const viaLabel = canvasVia === 'worker' ? 'worker' : canvasVia === 'blob' ? 'toBlob' : canvasVia === 'dataurl' ? '同步' : ''
+              const viaNote = `${viaLabel ? ` · 编码=${viaLabel}` : ''}${canvasSyncHits ? `（同步降级 ${canvasSyncHits} 次）` : ''}`
               emitEvent(run, dr, deviceIdx, {
                 ts: Date.now(), level: 'info', type: 'frame_stats',
-                text: `抓帧诊断（${actualSource}${actualSource === 'canvas' ? canvasSizeNote : ''}）：平均 ${Math.round(statsMs / statsFrames)}ms/张（CDP 往返 ${Math.round(statsCdpMs / statsFrames)}ms），实际吞吐约 ${Math.round((statsFrames * 1000) / elapsed)}fps`,
+                text: `抓帧诊断（${actualSource}${actualSource === 'canvas' ? canvasSizeNote + viaNote : ''}）：平均 ${Math.round(statsMs / statsFrames)}ms/张（CDP 往返 ${Math.round(statsCdpMs / statsFrames)}ms），实际吞吐约 ${Math.round((statsFrames * 1000) / elapsed)}fps`,
               })
               statsFrames = 0
               statsMs = 0
               statsCdpMs = 0
               statsWindowAt = 0
+              canvasSyncHits = 0
             }
             recorder?.push(buf, true)
           }
@@ -1794,7 +2043,7 @@ export async function executeDeviceRun(
         }
         emitEvent(run, dr, deviceIdx, {
           ts: Date.now(), level: 'info', type: 'frame_mode',
-          text: `帧策略：${desired === 'active' ? `自适应 ${MIN_FRAME_FPS}~${MAX_FRAME_FPS}fps ${FRAME_FORMAT.toUpperCase()} ${effDpr(device)}x` : desired === 'sparse' ? `稀疏 ${SPARSE_FPS}fps（无观看者，保留录屏）` : '暂停（无观看者且未录制）'}`,
+          text: `帧策略：${desired === 'active' ? `自适应 ${MIN_FRAME_FPS}~${fpsCap()}fps ${FRAME_FORMAT.toUpperCase()} ${effDpr(device)}x` : desired === 'sparse' ? `稀疏 ${SPARSE_FPS}fps（无观看者，保留录屏）` : '暂停（无观看者且未录制）'}`,
         })
       }).catch((e: any) => {
         console.error(`[frame] 切换帧策略失败 run=${runId} idx=${deviceIdx}: ${e?.message || e}`)
@@ -1891,13 +2140,14 @@ export async function executeDeviceRun(
       } finally { samplingNet = false }
     }, 5000))
 
-    // 每 3s 采样页面 rAF 帧率：把「游戏自身渲染帧率」与「抓帧耗时」分开观测
+    // 每 3s 采样页面 rAF 帧率：主 frame 与游戏 iframe 分别采样。游戏在跨域 iframe 里时有独立
+    // 渲染线程，只采主 frame 会把游戏线程被取帧阻塞的卡顿完全掩盖。
     let samplingFps = false
     scope.trackTimer(setInterval(async () => {
       if (samplingFps || sessionDead || dr.status !== 'running') return
       samplingFps = true
       try {
-        const fps = await activeSession.page.evaluate(() => new Promise<number>((resolve) => {
+        const sampleRaf = (frame: any) => frame.evaluate(() => new Promise<number>((resolve) => {
           let n = 0
           const t0 = performance.now()
           const tick = () => {
@@ -1907,11 +2157,20 @@ export async function executeDeviceRun(
             else resolve((n * 1000) / dt)
           }
           requestAnimationFrame(tick)
-        }))
+        })) as Promise<number>
+        const mainF = activeSession.page.mainFrame()
+        const gameF = canvasTarget && !canvasTarget.isDetached?.() ? canvasTarget : null
+        const wantGame = !!gameF && gameF !== mainF
+        const [mainFps, gameFps] = await Promise.all([
+          sampleRaf(mainF).catch(() => 0),
+          wantGame ? sampleRaf(gameF).catch(() => 0) : Promise.resolve(0),
+        ])
         if (!sessionDead) {
           emitEvent(run, dr, deviceIdx, {
             ts: Date.now(), level: 'info', type: 'page_fps',
-            text: `页面渲染帧率：约 ${Math.round(fps)}fps（rAF 采样 1s）`,
+            text: wantGame && gameFps
+              ? `页面渲染帧率：主帧约 ${Math.round(mainFps)}fps｜游戏帧约 ${Math.round(gameFps)}fps（rAF 采样 1s）`
+              : `页面渲染帧率：约 ${Math.round(mainFps)}fps（rAF 采样 1s）`,
           })
         }
       } catch { /* 页面导航/关闭瞬间采样可能失败，忽略 */ }

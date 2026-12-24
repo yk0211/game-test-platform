@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events'
-import type { RunEvent, DeviceStatus, WsClientMessage } from '#shared/types'
+import type { RunEvent, DeviceStatus, WsClientMessage, FrameGeom } from '#shared/types'
 
 /**
  * 进程内事件总线。既然 Runner 与 WS Hub 在同一进程，
@@ -41,6 +41,8 @@ export const viewerTopic = (runId: string, deviceIdx: number) => `viewers:${runI
 export const consoleViewerTopic = (runId: string, deviceIdx: number) => `console-viewers:${runId}:${deviceIdx}`
 /** 网络延迟采样通道：net-latency:<runId>:<deviceIdx>（定时采样，不写 RunRecord） */
 export const netLatencyTopic = (runId: string, deviceIdx: number) => `net-latency:${runId}:${deviceIdx}`
+/** 帧几何通道：frame-geom:<runId>:<deviceIdx>（当前帧在视口里的真实矩形，变化时才广播） */
+export const frameGeomTopic = (runId: string, deviceIdx: number) => `frame-geom:${runId}:${deviceIdx}`
 
 /** 各 topic 的 payload interface：emit 与 on 两侧共享同一份形状，不再靠注释约定 */
 export interface TopicPayloadMap {
@@ -52,6 +54,7 @@ export interface TopicPayloadMap {
   command: WsClientMessage
   commandResult: { requestId: string; ok: boolean; text?: string; error?: string; details?: string[] }
   viewer: { runId: string; deviceIdx: number; count: number }
+  frameGeom: { runId: string; deviceIdx: number; geom: FrameGeom }
   finish: void
 }
 
@@ -189,4 +192,24 @@ export function removeConsoleViewer(runId: string, deviceIdx: number): number {
 /** 设备运行结束时清理残留的日志查看者计数 */
 export function clearConsoleViewers(runId: string, deviceIdx: number): void {
   consoleViewerCounts.delete(viewerKey(runId, deviceIdx))
+}
+
+/**
+ * 每路最近一次的帧几何（页内 canvas 源只含游戏 iframe 那块 canvas 时，帧并不是整屏）。
+ * 与 netLatency 同样挂 globalThis，保证 runner 与 WS 路由读同一份。
+ * 不随运行结束清理：重放末帧（getLastFrame）时仍要按同一几何把图摆回正确位置。
+ */
+const fg = globalThis as typeof globalThis & { __gameTestFrameGeom?: Map<string, FrameGeom> }
+if (!fg.__gameTestFrameGeom) fg.__gameTestFrameGeom = new Map()
+const frameGeoms = fg.__gameTestFrameGeom
+
+/** 更新并广播帧几何（仅几何变化时由 runner 调用） */
+export function setFrameGeom(runId: string, deviceIdx: number, geom: FrameGeom): void {
+  frameGeoms.set(`${runId}:${deviceIdx}`, geom)
+  bus.emit(frameGeomTopic(runId, deviceIdx), { runId, deviceIdx, geom })
+}
+
+/** 取该路最近一次帧几何；新订阅者回放末帧时一并补发 */
+export function getFrameGeom(runId: string, deviceIdx: number): FrameGeom | undefined {
+  return frameGeoms.get(`${runId}:${deviceIdx}`)
 }

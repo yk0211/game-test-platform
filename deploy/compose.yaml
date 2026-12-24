@@ -45,6 +45,10 @@ services:
       NUXT_FRAME_SOURCE: ${NUXT_FRAME_SOURCE:-canvas}
       # 并发在途抓帧路数：1=串行（约 14fps），2/3 利用截图延迟重叠把吞吐提到 26/34fps
       NUXT_FRAME_INFLIGHT: ${NUXT_FRAME_INFLIGHT:-3}
+      # canvas 取帧帧率上限：toBlob 后台编码后仍有快照/回传占用游戏线程，30fps 留余量
+      NUXT_CANVAS_MAX_FPS: ${NUXT_CANVAS_MAX_FPS:-30}
+      # canvas 取帧并发路数：toBlob 异步编码后可双并发，吞吐从 ~30fps 提到 ~45fps
+      NUXT_CANVAS_INFLIGHT: ${NUXT_CANVAS_INFLIGHT:-1}
       # 解锁帧率硬顶：原先 maxFrameFps=8 封顶，即使单帧编码降到 20~25ms 也只跑 8fps。
       # 解锁到 60 后帧率由真实编码耗时决定（软渲染下约 20fps），画质完全不变。
       NUXT_FRAME_FPS: ${NUXT_FRAME_FPS:-10}

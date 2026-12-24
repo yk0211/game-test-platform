@@ -43,6 +43,13 @@ export default defineNuxtConfig({
     // 实时帧抓帧源：canvas=页内 canvas.toDataURL（绕开 captureScreenshot 管线，快）；
     // screenshot=CDP 截图。canvas 取不到时会自动回退 screenshot。运行时用 NUXT_FRAME_SOURCE 覆盖。
     frameSource: 'canvas',
+    // canvas 取帧帧率上限（NUXT_CANVAS_MAX_FPS）：toBlob 编码已移到后台线程，但每帧仍有
+    // 快照拷贝 + base64 回传占用游戏 iframe 线程，压到 30fps 给游戏渲染/输入留余量。
+    // 走截图兜底时不受此上限限制。
+    canvasMaxFps: 30,
+    // canvas 取帧在途路数（NUXT_CANVAS_INFLIGHT）：toBlob/Worker 编码已异步，
+    // 双并发可把单路 ~30fps 的吞吐提到 ~45fps；若游戏帧率被拖低可设回 1。
+    canvasInflight: 1,
     // 并发在途抓帧路数：captureScreenshot 单帧约 80ms 主要是合成器/编码延迟，
     // 多路并发几乎不增加单帧耗时却能线性提高吞吐（2 路实测 26fps，3 路预期 30~35fps）。
     // 上限 4，过高会与游戏抢 GPU 反而拖低 page_fps。运行时用 NUXT_FRAME_INFLIGHT 覆盖。
