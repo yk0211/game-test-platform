@@ -18,8 +18,6 @@ const submitting = ref(false)
 const toast = ref('')
 const totalInstances = computed(() => selectedDeviceIds.value.length * instances.value)
 const overLimit = computed(() => totalInstances.value > MAX_INSTANCES_PER_RUN)
-const selectedGameName = computed(() => games.value?.find(g => g.id === selectedGameId.value)?.name || '未选择')
-const previewWindows = computed(() => Array.from({ length: Math.min(Math.max(totalInstances.value, 0), MAX_INSTANCES_PER_RUN) }, (_, i) => i))
 
 // 设备搜索 + 下拉多选
 const deviceQuery = ref('')
@@ -94,6 +92,11 @@ async function loadActions() {
 }
 void loadActions()
 
+/** 登录业务动作（id=login）：运行步骤配置了它时，每个实例必须在批量变量里提供 account */
+const loginAction = computed(() => availableActions.value.find(a => a.id === 'login') || null)
+/** 运行步骤中 action 节点实际使用的动作：优先 login，否则回退到第一个可用动作 */
+const flowAction = computed(() => loginAction.value || availableActions.value[0] || null)
+
 watch(games, (g) => {
   const first = g?.[0]
   if (first && !selectedGameId.value) selectedGameId.value = first.id
@@ -117,11 +120,29 @@ const flowSteps = ref<FlowStep[]>([])
 const flowAddKey = ref('wait')
 /** 用户是否手动改过步骤：改过就不再随变量/动作自动重置 */
 const flowTouched = ref(false)
+/** 运行步骤中是否配置了登录动作（决定批量变量必填 / 启动前校验） */
+const flowHasLoginAction = computed(() =>
+  flowAction.value?.id === 'login' && flowSteps.value.some(s => s.key === 'action'),
+)
+/** 登录动作的必填参数名（如 account） */
+const flowRequiredParams = computed(() =>
+  flowAction.value?.id === 'login'
+    ? (flowAction.value.params || []).filter(p => p.required).map(p => p.name)
+    : [],
+)
+/** 填了批量变量但运行步骤里没有登录动作：变量不会被使用，需要提醒补齐步骤或清空变量 */
+const varsWithoutLoginStep = computed(() => variableInput.value.rows.length > 0 && !flowHasLoginAction.value)
+
+function actionStepPreset() {
+  const base = FLOW_PRESETS.find(p => p.key === 'action')!
+  const a = flowAction.value
+  return { key: base.key, label: base.label, detail: a ? `id: ${a.id}` : base.detail }
+}
 
 function defaultFlowSteps(): FlowStep[] {
   const steps: FlowStep[] = [{ uid: ++flowSeq, ...FLOW_PRESETS[0]! }]
   if (variableInput.value.rows.length && availableActions.value.length) {
-    steps.push({ uid: ++flowSeq, ...FLOW_PRESETS[1]! })
+    steps.push({ uid: ++flowSeq, ...actionStepPreset() })
   } else {
     steps.push({ uid: ++flowSeq, ...FLOW_PRESETS[3]! })
   }
@@ -136,7 +157,8 @@ function addFlowStep(key: string) {
   const preset = FLOW_PRESETS.find(p => p.key === key)
   if (!preset) return
   flowTouched.value = true
-  flowSteps.value = [...flowSteps.value, { uid: ++flowSeq, ...preset }]
+  const step = key === 'action' ? actionStepPreset() : preset
+  flowSteps.value = [...flowSteps.value, { uid: ++flowSeq, ...step }]
 }
 function removeFlowStep(uid: number) {
   flowTouched.value = true
@@ -148,7 +170,7 @@ const autoCaseYaml = computed(() => {
   const lines = ['name: 自动生成', 'timeout: 240s', 'steps:']
   for (const s of flowSteps.value) {
     if (s.key === 'action') {
-      const a = availableActions.value[0]
+      const a = flowAction.value
       if (!a) continue
       lines.push('  - action:', `      id: ${a.id}`)
       const params = (a.params || []).filter(p => p.required)
@@ -185,6 +207,28 @@ async function startRun() {
   if (variableInput.value.error) {
     toast.value = `批量变量错误：${variableInput.value.error}`
     return
+  }
+  // 填了批量变量却没配置登录业务动作：变量不会被执行，启动前拦下
+  if (varsWithoutLoginStep.value) {
+    toast.value = '已填写批量变量，但运行步骤未配置登录业务动作（login）：请添加「业务动作」步骤，或清空批量变量'
+    return
+  }
+  // 运行步骤里配置了登录业务动作时，每个实例都需要变量提供账号等必填参数
+  if (flowHasLoginAction.value) {
+    const rows = variableInput.value.rows
+    if (!rows.length) {
+      toast.value = '运行步骤已配置登录动作：请先在「批量变量」填写数据（每个实例一组，含 account）'
+      return
+    }
+    for (let i = 0; i < rows.length; i++) {
+      for (const name of flowRequiredParams.value) {
+        const v = rows[i]![name]
+        if (v === undefined || v === null || String(v).trim() === '') {
+          toast.value = `批量变量第 ${i + 1} 组缺少登录动作必填字段 ${name}`
+          return
+        }
+      }
+    }
   }
   submitting.value = true
   toast.value = ''
@@ -395,14 +439,14 @@ watch(
             <div v-if="i < flowSteps.length - 1" class="flow__arrow" aria-hidden="true">→</div>
           </template>
         </div>
-        <div class="row" style="margin-top:16px; align-items: flex-end">
+        <div class="row flow-add">
           <div class="field" style="min-width: 150px">
             <label for="flow-add">添加步骤</label>
             <select id="flow-add" v-model="flowAddKey">
               <option v-for="p in FLOW_PRESETS" :key="p.key" :value="p.key">{{ p.label }}</option>
             </select>
           </div>
-          <button class="btn btn--secondary btn--sm" style="padding-bottom:12px" @click="flowAddKey && addFlowStep(flowAddKey)">＋ 添加</button>
+          <button class="btn btn--secondary btn--sm" @click="flowAddKey && addFlowStep(flowAddKey)">＋ 添加</button>
         </div>
         <p class="hint hint--small" style="margin-top:10px">当前用例由这些步骤自动生成，[变量] 会替换为批量变量的值。</p>
       </div>
@@ -410,24 +454,35 @@ watch(
       <div class="card card--rail">
         <div class="card__head">
           <h2>5 · 批量变量</h2>
-          <span class="muted mono">可选 · 同一套动作 × 不同参数</span>
+          <span class="muted mono">{{ flowHasLoginAction ? '必填 · 登录动作需要 account' : '可选 · 同一套动作 × 不同参数' }}</span>
         </div>
         <div class="field">
-          <label for="batch-vars">变量 JSON（每行一组，敏感值只存服务端运行记录）</label>
+          <label for="batch-vars">变量 JSON（数组，每个实例一组；敏感值只存服务端运行记录）</label>
           <textarea
             id="batch-vars"
             v-model="variablesText"
-            rows="5"
+            class="batch-vars"
+            rows="1"
             spellcheck="false"
             placeholder='[{"account":"8554662777"},{"account":"8344555687"}]'
           />
         </div>
-        <p class="hint hint--small" :class="{ 'hint--error': variableInput.error }">
+        <p
+          class="hint hint--small"
+          :class="{
+            'hint--error': variableInput.error || varsWithoutLoginStep || (flowHasLoginAction && !variableInput.rows.length),
+            'hint--nowrap': !variableInput.error && !varsWithoutLoginStep && !(flowHasLoginAction && !variableInput.rows.length),
+          }"
+        >
           {{ variableInput.error
             ? variableInput.error
             : variableInput.rows.length
-              ? `已填 ${variableInput.rows.length} 组，与 ${selectedDeviceIds.length} 台 × ${instances.value} 窗口一一对应；用例中用 \${account} 引用`
-              : '不填则不自动登录；每组填 account 即可，验证码默认 888888（可用 code 覆盖）' }}
+              ? varsWithoutLoginStep
+                ? `已填 ${variableInput.rows.length} 组，但运行步骤未配置登录动作：请添加「业务动作」步骤`
+                : `已填 ${variableInput.rows.length} 组，与 ${selectedDeviceIds.length} 台 × ${instances} 窗口一一对应；用例中用 \${account} 引用`
+              : flowHasLoginAction
+                ? '运行步骤已配登录动作，必须填写变量：每个实例一组，含 account'
+                : '不填不登录；填 account，验证码 888888（code 可覆盖）' }}
         </p>
         <details v-if="availableActions.length" class="action-help">
           <summary>可用通用动作（{{ availableActions.length }}）· 点击展开</summary>
@@ -439,40 +494,6 @@ watch(
           <pre class="action-help__snippet">{{ actionSnippet }}</pre>
         </details>
         <p v-else class="hint hint--small">未加载业务动作：内置动作在 config/business-actions/，可放到 data/business-actions/ 覆盖</p>
-      </div>
-
-      <div class="section-head">
-        <h2>配置预览</h2>
-        <span class="muted mono">run.config / preview</span>
-      </div>
-      <!-- 实时反映当前选择的运行预览：放在页面底部，不把首屏配置往下推 -->
-      <div class="preview" role="img" aria-label="当前运行的配置预览">
-        <div class="preview__bar">
-          <span class="dot live" />
-          <span class="dot" />
-          <span class="dot" />
-          <span class="preview__title">run.config / preview</span>
-        </div>
-        <div class="preview__body">
-          <div class="preview__row"><span>游戏</span><span>{{ selectedGameName }}</span></div>
-          <div class="preview__row"><span>用例</span><span>启动时自动生成</span></div>
-          <div class="preview__row"><span>窗口</span><span>{{ totalInstances }} / {{ MAX_INSTANCES_PER_RUN }}</span></div>
-          <div>
-            <div class="preview__row"><span>设备</span><span>{{ selectedDeviceIds.length }} 台</span></div>
-            <div class="preview__chips" style="margin-top:12px">
-              <span v-for="d in selectedDevices" :key="d.id" class="device-tag">{{ d.name }}</span>
-              <span v-if="!selectedDevices.length" class="muted">尚未选择设备</span>
-            </div>
-          </div>
-          <div class="preview__grid">
-            <div v-for="i in previewWindows" :key="i" class="preview__win" :class="{ live: i < totalInstances }">
-              #{{ i }}
-            </div>
-            <div v-if="!previewWindows.length" class="muted" style="grid-column:1/-1;text-align:center;padding:28px 0">
-              选择设备后显示独立窗口
-            </div>
-          </div>
-        </div>
       </div>
 
       <div class="launch">
@@ -564,9 +585,44 @@ watch(
   font-size: 18px;
   line-height: 1;
 }
+/* 添加步骤行：按钮与左侧 select 垂直居中对齐（select 高 44px、按钮高 34px → 底部留 5px 抵消差值的下半部分） */
+.flow-add {
+  margin-top: 16px;
+  align-items: flex-end;
+}
+.flow-add .btn {
+  height: 34px;
+  margin-bottom: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
 .hint--small {
   font-size: 12px;
   opacity: .85;
+}
+/* 卡片上下间距与左右栅格间距统一为 16px：去掉全局 .card 的 margin-bottom（否则叠加 .stack gap 变 32px） */
+.card {
+  margin-bottom: 0;
+}
+/* 批量变量输入框：单行固定高度（与其它输入框 44px 对齐），不随内容/拖拽改变高度，长 JSON 横向滚动 */
+.batch-vars {
+  height: 44px;
+  min-height: 44px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  line-height: 22px;
+  white-space: pre;
+  overflow-x: auto;
+  overflow-y: hidden;
+  resize: none;
+}
+/* 批量变量卡片的说明：三栏布局下卡片内容宽约 352px，桌面端强制单行（字号与其它卡片提示一致）；
+   窄屏（<1280px 卡片变窄）保持可换行，避免文字溢出卡片 */
+@media (min-width: 1280px) {
+  .hint--nowrap {
+    white-space: nowrap;
+  }
 }
 .hint--small.hint--error {
   opacity: 1;
@@ -594,7 +650,8 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  margin-top: 28px;
+  /* 与上方卡片间距保持一致：卡片自身 margin-bottom 16 + .stack gap 16，这里不再额外加间距 */
+  margin-top: 0;
   padding: 22px 24px;
   border-radius: 16px;
   border: 1px solid color-mix(in oklab, var(--accent) 32%, transparent);

@@ -3,6 +3,7 @@ import { browserPoolCapacity } from './browser-pool'
 import { getRunInternal, saveRun, newId, getGamesForUser, getCasesForUser, getDevicesForUser, countActiveInstances, countActiveInstancesForUser } from './store'
 import { executeDeviceRun } from './runner'
 import { clearFinishSignals } from './finish-signal'
+import { findBusinessAction } from './business-actions'
 import { MAX_ACTIVE_INSTANCES_PER_USER, MAX_INSTANCES_PER_RUN, MAX_TOTAL_ACTIVE_INSTANCES, type CreateRunInput, type RunRecord, type DeviceRun, type RunVariables } from '#shared/types'
 
 /**
@@ -71,9 +72,41 @@ function alignVariables(
   return rows
 }
 
+/** 用例 YAML 是否包含登录业务动作节点（- action: 后紧跟 id: login） */
+function caseHasLoginAction(yaml: string): boolean {
+  return (
+    /-\s*action:\s*\n\s+id:\s*['"]?login['"]?\s*(?:\n|$)/.test(yaml) ||
+    /-\s*action:\s*\{[^}]*\bid:\s*['"]?login['"]?/.test(yaml)
+  )
+}
+
+/**
+ * 用例配置了登录业务动作时，每个实例都必须有批量变量提供账号（及登录动作其它必填参数）；
+ * 否则运行到该步骤会因缺少 account 失败，在准入阶段直接拦下。
+ */
+function validateLoginVariables(input: CreateRunInput, caseYaml: string | undefined) {
+  if (!caseYaml || !caseHasLoginAction(caseYaml)) return
+  const rows = input.variables
+  if (!rows?.length) {
+    throw new RunInputError('运行步骤包含登录动作：必须先填写批量变量（每个实例一组，含 account）')
+  }
+  const required = (findBusinessAction('login')?.params || [])
+    .filter(p => p.required)
+    .map(p => p.name)
+  for (let i = 0; i < rows.length; i++) {
+    for (const name of required) {
+      const v = rows[i]![name]
+      if (v === undefined || v === null || String(v).trim() === '') {
+        throw new RunInputError(`批量变量第 ${i + 1} 组缺少登录动作必填字段 ${name}`)
+      }
+    }
+  }
+}
+
 /** 提交一次运行：落盘 RunRecord，然后把每个窗口作为一个独立子任务入队 */
 export function submitRun(input: CreateRunInput, ownerId: string): RunRecord {
   validateCreateRunInput(input, ownerId)
+  validateLoginVariables(input, getCasesForUser(ownerId).find(c => c.id === input.caseId)?.yaml)
   // 只从当前账号自己的设备预设里选，防止跨账号引用设备 ID
   const devices = getDevicesForUser(ownerId)
   const selected = input.deviceIds
