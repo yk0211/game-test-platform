@@ -1707,7 +1707,7 @@ export async function executeDeviceRun(
     //   冷却 CANVAS_RETRY_MS 后自动重试恢复。
     // - 探测结果缓存到 canvasTarget（定位到的 frame），命中期间只 evaluate 该 frame。
     type CanvasGrab = {
-      status: 'ok' | 'no-canvas' | 'frame-error' | 'blank' | 'error'
+      status: 'ok' | 'no-canvas' | 'frame-error' | 'blank' | 'dom-overlay' | 'error'
       data?: string
       w?: number
       h?: number
@@ -1715,6 +1715,8 @@ export async function executeDeviceRun(
       sample?: string
       tags?: { img?: number; video?: number; svg?: number; div?: number; iframe?: number }
       reason?: string
+      /** 帧内 DOM 覆盖层命中情况（仅 status=dom-overlay 时返回）：covered/total 为采样点被遮挡数 */
+      overlay?: { covered: number; total: number }
       /** 取帧编码路径：worker=Blob Worker+OffscreenCanvas 后台编码；blob=toBlob 异步编码；dataurl=同步降级（会卡游戏线程） */
       via?: string
       /** 页内 Worker 状态：ok=生效；否则为不可用原因（CSP 拦截 / createImageBitmap 失败 / 超时等） */
@@ -1760,16 +1762,35 @@ export async function executeDeviceRun(
     let baseLastHash = 0
     let baseKickTimer: ReturnType<typeof setTimeout> | null = null
     let needBaseBeforeCanvas = false
+    // 在途底图抓取的完成信号：强制抓底图（首帧 canvas 广播前）时等待旧请求结束再抓新的一张，
+    // 旧实现遇到 baseInflight 直接 return，首帧 canvas 会在没有/旧底图的情况下先发出，前端闪黑
+    let baseInflightDone: Promise<void> = Promise.resolve()
+    let baseLastDoneAt = 0
+    // 帧内 canvas 暂不可用（页内 DOM 覆盖层 / canvas 空白）时按帧走整屏截图：
+    // canvas 帧只含画布像素，盖上去会把 iframe 自带 loading 页、弹窗或黑画布直接显示出来
+    let canvasHidden = false
+    let canvasHiddenNote = ''
+    // 连续 2 帧取到有效 canvas 画面才恢复，避免 loading 页淡出/弹窗动画时在截图与 canvas 间来回抖动
+    let canvasVisibleStreak = 0
 
     const canBaseCapture = () =>
-      !sessionDead && !useScreenshotSource && !overlayActive && !!canvasTarget && frameMode !== 'paused'
+      !sessionDead && !useScreenshotSource && !overlayActive && !canvasHidden && !!canvasTarget && frameMode !== 'paused'
 
     /** 抓一张整屏 JPEG 作底图并广播；force=true 时忽略内容去重（切源/几何变化/覆盖层消失后必须重发） */
     const captureBaseNow = async (force = false): Promise<void> => {
       if (!canBaseCapture()) return
-      if (baseInflight) { if (force) baseForcePending = true; return }
+      const requestedAt = Date.now()
+      while (baseInflight) {
+        if (!force) return
+        await baseInflightDone
+        if (!canBaseCapture()) return
+        // 等待期间若已有一张新底图广播（完成时间晚于本次请求发起时刻），强制请求即已满足
+        if (baseLastDoneAt >= requestedAt) return
+      }
       baseInflight = true
       baseLastAt = Date.now()
+      let release!: () => void
+      baseInflightDone = new Promise<void>((resolve) => { release = resolve })
       try {
         const shot = await session!.captureCdp.send('Page.captureScreenshot', {
           format: 'jpeg', quality: BASE_QUALITY,
@@ -1786,10 +1807,8 @@ export async function executeDeviceRun(
       } catch { /* 导航/切覆盖层瞬间可能失败，下一次定时再刷 */ }
       finally {
         baseInflight = false
-        if (baseForcePending) {
-          baseForcePending = false
-          scheduleBaseSoon(120, true)
-        }
+        baseLastDoneAt = Date.now()
+        release()
       }
     }
 
@@ -1807,11 +1826,12 @@ export async function executeDeviceRun(
       }, Math.max(0, delayMs)))
     }
 
-    // canvas 取帧（toBlob 异步编码）时给游戏线程留余量：上限压到 CANVAS_MAX_FPS；截图兜底/覆盖层整屏帧用全局上限
-    const fpsCap = () => (useScreenshotSource || overlayActive ? MAX_FRAME_FPS : Math.min(MAX_FRAME_FPS, CANVAS_MAX_FPS))
+    // canvas 取帧（toBlob 异步编码）时给游戏线程留余量：上限压到 CANVAS_MAX_FPS；
+    // 截图兜底/覆盖层整屏帧/帧内 canvas 暂不可用（DOM 覆盖或空白）时用全局上限
+    const fpsCap = () => (useScreenshotSource || overlayActive || canvasHidden ? MAX_FRAME_FPS : Math.min(MAX_FRAME_FPS, CANVAS_MAX_FPS))
     // canvas 取帧编码已异步（toBlob/Worker），允许少量并发把吞吐拉到 40fps+；
-    // 走截图兜底/覆盖层整屏截图时用 FRAME_INFLIGHT。未定位到 canvas 时都走截图兜底。
-    const inflightLimit = () => (useScreenshotSource || overlayActive || !canvasTarget ? FRAME_INFLIGHT : CANVAS_INFLIGHT)
+    // 走截图兜底/覆盖层整屏截图/帧内 canvas 暂不可用时用 FRAME_INFLIGHT。未定位到 canvas 时都走截图兜底。
+    const inflightLimit = () => (useScreenshotSource || overlayActive || canvasHidden || !canvasTarget ? FRAME_INFLIGHT : CANVAS_INFLIGHT)
 
     /**
      * 帧几何同步：canvas 源抓到的帧只含游戏 iframe 那块 canvas（实测 440×841，视口是 440×956），
@@ -1905,6 +1925,8 @@ export async function executeDeviceRun(
         lastCanvasInfo = null
         overlayLastHit = false
         overlayConsec = 0
+        canvasHidden = false
+        canvasHiddenNote = ''
         if (overlayActive) {
           overlayActive = false
           sameFrames = 0
@@ -1957,6 +1979,8 @@ export async function executeDeviceRun(
           lastCanvasInfo = null
           overlayLastHit = false
           overlayConsec = 0
+          canvasHidden = false
+          canvasHiddenNote = ''
           if (overlayActive) {
             overlayActive = false
             sameFrames = 0
@@ -2038,7 +2062,9 @@ export async function executeDeviceRun(
         } else {
         const { r } = await evalFrame(canvasTarget)
         if (usable(r)) return { ...r, frame: canvasTarget }
-          if (r.status === 'blank' || r.status === 'error') return r
+        // blank / dom-overlay 都是该 frame 的明确答复（canvas 还在，只是本帧没内容或在加载层下面），
+        // 保留 canvasTarget 下一帧继续只问它；error 才视为 canvas 不可用
+        if (r.status === 'blank' || r.status === 'dom-overlay' || r.status === 'error') return r
           // frame 已重载/页面跳转：重新全量探测（立即，不受限流）
           canvasTarget = null
           lastCanvasProbeAt = 0
@@ -2091,6 +2117,8 @@ export async function executeDeviceRun(
       if (useScreenshotSource) return
       useScreenshotSource = true
       canvasTarget = null
+      canvasHidden = false
+      canvasHiddenNote = ''
       canvasRetryAt = Date.now() + CANVAS_RETRY_MS
       emitEvent(run, dr, deviceIdx, {
         ts: Date.now(), level: 'warn', type: 'frame_source',
@@ -2106,6 +2134,8 @@ export async function executeDeviceRun(
       if (grab.status === 'ok' && grab.data) {
         useScreenshotSource = false
         canvasFailStreak = 0
+        canvasHidden = false
+        canvasHiddenNote = ''
         canvasRetryAt = 0
         canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
         canvasVia = grab.via || ''
@@ -2152,10 +2182,33 @@ export async function executeDeviceRun(
             data = grab.data
             // 覆盖层检测可能在 evaluate 期间把帧源切到整屏截图：本帧丢弃 canvas 结果，改走下方截图路径
             if (overlayActive) data = undefined
+            // 从隐藏态恢复前先要求连续 2 帧有效：本帧先记一次有效数，仍按截图发（holdHidden），下一帧再切回
+            let holdHidden = false
+            if (data && canvasHidden) {
+              if (canvasVisibleStreak < 1) {
+                canvasVisibleStreak++
+                data = undefined
+                holdHidden = true
+              } else {
+                canvasVisibleStreak = 0
+              }
+            }
             if (data) {
               actualSource = 'canvas'
               geomGrab = grab
               canvasFailStreak = 0
+              // 帧内 canvas 恢复有效画面（loading 页消失 / 覆盖层关闭 / 黑帧结束）：回到 canvas 取帧
+              if (canvasHidden) {
+                const note = canvasHiddenNote
+                canvasHidden = false
+                canvasHiddenNote = ''
+                emitEvent(run, dr, deviceIdx, {
+                  ts: Date.now(), level: 'info', type: 'frame_source',
+                  text: `页内 canvas 已恢复有效画面（此前：${note || '不可见'}）：切回 canvas 取帧，几何变化时先刷新底图`,
+                })
+                sameFrames = 0
+                currentFps = Math.max(currentFps, fpsCap())
+              }
               canvasSizeNote = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
               canvasVia = grab.via || ''
               if (grab.via === 'dataurl') canvasSyncHits++
@@ -2170,14 +2223,39 @@ export async function executeDeviceRun(
                     : `canvas Worker 未生效（${grab.wdiag}），退回 ${grab.via === 'blob' ? 'toBlob' : '同步 toDataURL'} 编码`,
                 })
               }
-            } else if (grab.status === 'blank' || grab.status === 'error') {
-              // canvas 存在但取不到有效像素：跨域污染 / 空白画面，连续 3 次回退截屏
+            } else if (holdHidden) {
+              // 隐藏态恢复确认中：本帧仍用整屏截图，下一帧继续验证
+            } else if (grab.status === 'dom-overlay' || grab.status === 'blank') {
+              canvasVisibleStreak = 0
+              // canvas 仍在但本帧没有可见内容：iframe 内 DOM 加载页/弹窗压在画布上（dom-overlay），
+              // 或 canvas 还是纯色/近黑的空画面（blank，引擎尚未画出第一帧/场景转场）。
+              // 这类 canvas 帧会盖掉 DOM 加载页或直接呈现黑屏，本帧改用整屏截图显示页面真实内容，
+              // 不计数失败、不触发回退冷却；下一帧继续探测 canvas，恢复有效画面后自动切回。
+              const note = grab.status === 'dom-overlay'
+                ? `页内 DOM 覆盖层（${grab.overlay?.covered ?? 0}/${grab.overlay?.total ?? 0} 个采样点被遮挡）`
+                : '页内 canvas 为空白画面（loading/转场）'
+              if (!canvasHidden || canvasHiddenNote !== note) {
+                canvasHidden = true
+                canvasHiddenNote = note
+                emitEvent(run, dr, deviceIdx, {
+                  ts: Date.now(), level: 'info', type: 'frame_source',
+                  text: `${note}：临时改用整屏截图（loading/弹窗原样显示），画面恢复后自动切回 canvas`,
+                })
+                sameFrames = 0
+                currentFps = Math.max(currentFps, fpsCap())
+              }
+            } else if (grab.status === 'error') {
+              // canvas 存在但取帧报错（典型：跨域图片污染），连续 3 次回退截屏
               if (++canvasFailStreak >= 3) {
                 const size = grab.w && grab.h ? ` ${grab.w}x${grab.h}` : ''
                 fallbackToScreenshot(`canvas 存在但取帧失败（${grab.status}${size}${grab.reason ? `: ${grab.reason}` : ''}）`)
               }
+            } else {
+              // no-canvas / frame-error：页面尚未渲染出游戏 canvas（加载/登录阶段常态），本帧直接走截屏兜底，不回退
+              canvasHidden = false
+              canvasHiddenNote = ''
+              canvasVisibleStreak = 0
             }
-            // no-canvas / frame-error：页面尚未渲染出游戏 canvas（加载/登录阶段常态），本帧直接走截屏兜底，不回退
           } else if (canvasRetryAt && Date.now() >= canvasRetryAt) {
             // 回退冷却期满：单路重试 canvas，成功即恢复（避免跨域污染这类一次性误判永久锁死）
             const grab = await retryCanvasSource()

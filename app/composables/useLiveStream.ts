@@ -117,15 +117,18 @@ export function useLiveStream(
   function paint(bmp: ImageBitmap, fullViewport = false, geomOverride?: FrameGeom | null) {
     const el = canvas.value
     if (!el) { bmp.close(); return }
+    const hadFrame = hasFrame.value
     hasFrame.value = true
     // backing store 尺寸固定：所有帧都摆在同一画布上，
     // 不随帧尺寸重建画布，避免文字闪烁。
     const bs = getBackingSize?.()
     const tw = bs?.width || bmp.width
     const th = bs?.height || bmp.height
+    let resized = false
     if (el.width !== tw || el.height !== th) {
       el.width = tw
       el.height = th
+      resized = true
     }
     if (!ctx2d) ctx2d = el.getContext('2d')
     if (!ctx2d) { bmp.close(); return }
@@ -144,11 +147,14 @@ export function useLiveStream(
       const dh = g.h * sy
       const subRect = dx > 0.5 || dy > 0.5 || dw < tw - 0.5 || dh < th - 0.5
       if (subRect) {
-        // 非整屏（canvas 只覆盖 iframe 区域）：先铺整屏底图（主页面 DOM），再贴实时 canvas 帧；
-        // 底图还没到时先填深色底，底图解码完成后 applyBaseFrame 会触发重绘自动补上
+        // 非整屏（canvas 只覆盖 iframe 区域）：先铺整屏底图（主页面 DOM），再贴实时 canvas 帧。
+        // 底图还没解码完时不要整屏填深色：保留画布上已有的上一帧（通常是进游戏前的整屏截图，
+        // 顶部导航还在），只贴 canvas 区域；底图到达后 applyBaseFrame 会按同一几何重绘补全。
+        // 旧实现在这里填 #0b0d10，进游戏切换帧源瞬间会把整屏连同顶部导航一起刷黑。
         if (baseBitmap) {
           ctx2d.drawImage(baseBitmap, 0, 0, tw, th)
-        } else {
+        } else if (!hadFrame || resized) {
+          // 全新画布/画布刚重建且没有底图：没有可保留的上一帧，只能先给深色底
           ctx2d.fillStyle = '#0b0d10'
           ctx2d.fillRect(0, 0, tw, th)
         }

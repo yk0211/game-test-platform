@@ -84,6 +84,91 @@ export const CANVAS_FRAME_SOURCE = /* js */ `
     const q = (s) => { try { return document.querySelectorAll(s).length } catch { return -1 } }
     return { img: q('img'), svg: q('svg'), video: q('video'), div: q('div'), iframe: q('iframe') }
   }
+  // 该元素是否在视觉上会遮住下面的 canvas（排除透明/不可见/无内容的占位或输入捕获层）
+  const looksVisible = (el) => {
+    try {
+      if (!(el && el.tagName)) return false
+      const tag = el.tagName.toUpperCase()
+      if (tag === 'IMG' || tag === 'VIDEO' || tag === 'CANVAS' || tag === 'IFRAME' || tag === 'SVG' || tag === 'PICTURE') return true
+      const cs = window.getComputedStyle(el)
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') < 0.05) return false
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') return true
+      const m = /rgba?\\(([^)]+)\\)/.exec(cs.backgroundColor || '')
+      if (m) {
+        const parts = m[1].split(',').map((v) => parseFloat(v))
+        const a = parts.length >= 4 ? parts[3] : 1
+        if (a > 0.05) return true
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') return true
+      const txt = el.textContent || ''
+      if (txt.trim().length > 0) return true
+      return false
+    } catch (e) {
+      return false
+    }
+  }
+  // 帧内 DOM 覆盖层探测：在 canvas 可见矩形内采样，看 canvas 上方是否压着本 frame 自己的 DOM
+  // （游戏加载页 / 进度条 / 奖励弹窗 / 广告浮层等）。这些像素不在 canvas 里，若仍用 canvas 帧，
+  // 覆盖层会被原始 canvas 画面盖住 —— 表现就是 loading 阶段整块黑屏或弹窗消失。
+  const probeDomOverlay = (c, rect) => {
+    try {
+      if (!rect || !(rect.w > 4) || !(rect.h > 4)) return null
+      // Shadow DOM 里的 canvas 不在 document 的 elementsFromPoint 结果里，无法判断遮挡，跳过
+      if (c.getRootNode && c.getRootNode() !== document) return null
+      const cols = 4
+      const rows = 6
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      let covered = 0
+      let total = 0
+      for (let i = 0; i < cols; i++) {
+        for (let j = 0; j < rows; j++) {
+          const x = rect.x + rect.w * (0.1 + 0.8 * (i + 0.5) / cols)
+          const y = rect.y + rect.h * (0.1 + 0.8 * (j + 0.5) / rows)
+          if (x < 0 || y < 0 || x >= vw || y >= vh) continue
+          total++
+          const stack = document.elementsFromPoint(x, y) || []
+          for (let k = 0; k < stack.length; k++) {
+            const el = stack[k]
+            if (el === c) break
+            // 到达 canvas 的祖先容器：说明上方没有实质元素
+            if (el.contains && el.contains(c)) break
+            if (looksVisible(el)) { covered++; break }
+          }
+        }
+      }
+      const hit = total >= 4 && covered >= Math.max(2, Math.ceil(total * 0.15))
+      return { covered, total, hit }
+    } catch (e) {
+      return null
+    }
+  }
+  // 画布内容是否「空白」：纯色或近黑（未开始渲染 / loading 黑屏 / 转场黑帧）。
+  // 8x8 降采样后计算亮度极差与均值，极差很小说明整帧都是同一个颜色，没有可用画面信息。
+  const isBlankStats = (st) => !!st && (st.range <= 6 || st.mean <= 3)
+  const brightnessStats = (src) => {
+    try {
+      const s = document.createElement('canvas')
+      s.width = 8
+      s.height = 8
+      const x = s.getContext('2d', { willReadFrequently: true })
+      if (!x) return null
+      x.drawImage(src, 0, 0, 8, 8)
+      const data = x.getImageData(0, 0, 8, 8).data
+      let minL = 255
+      let maxL = 0
+      let sum = 0
+      for (let i = 0; i < data.length; i += 4) {
+        const l = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2]
+        if (l < minL) minL = l
+        if (l > maxL) maxL = l
+        sum += l
+      }
+      return { mean: sum / 64, range: maxL - minL }
+    } catch (e) {
+      return null
+    }
+  }
   // 输入事件到达探针：记录本 frame 内 document 收到的输入事件计数（判断 CDP 触摸有没有送达该 frame、click 有没有被合成）
   const inputProbe = { touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0, pointerdown: 0, pointerup: 0, mousedown: 0, mouseup: 0, click: 0, last: '' }
   ;['touchstart', 'touchmove', 'touchend', 'touchcancel', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click'].forEach((t) => {
@@ -114,6 +199,31 @@ export const CANVAS_FRAME_SOURCE = /* js */ `
       try {
         const w = bmp.width
         const h = bmp.height
+        // 空白帧判定：8x8 降采样后亮度极差很小（纯色/近黑）或均值接近纯黑，
+        // 说明 canvas 还没画出有效内容（loading 遮罩下 / 转场黑帧），直接回 blank，
+        // 上层改用整屏截图而不是把这张黑帧铺到页面上；同时省掉整帧 convertToBlob 编码
+        try {
+          const small = new OffscreenCanvas(8, 8)
+          const sx = small.getContext('2d')
+          if (sx) {
+            sx.drawImage(bmp, 0, 0, 8, 8)
+            const px = sx.getImageData(0, 0, 8, 8).data
+            let minL = 255
+            let maxL = 0
+            let sum = 0
+            for (let i = 0; i < px.length; i += 4) {
+              const l = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]
+              if (l < minL) minL = l
+              if (l > maxL) maxL = l
+              sum += l
+            }
+            if (maxL - minL <= 6 || sum / 64 <= 3) {
+              if (bmp.close) bmp.close()
+              self.postMessage({ id, status: 'blank', w, h, bytes: 0 })
+              return
+            }
+          }
+        } catch (e2) {}
         const off = new OffscreenCanvas(w, h)
         const ctx = off.getContext('2d')
         ctx.drawImage(bmp, 0, 0)
@@ -318,6 +428,18 @@ export const CANVAS_FRAME_SOURCE = /* js */ `
     const picked = pickCanvas()
     const c = picked.best
     if (!c) return Promise.resolve({ status: 'no-canvas', count: picked.count, sample: picked.sample, tags: tagsOf() })
+    // 帧内 DOM 覆盖层（游戏自带 loading 页 / 弹窗 / 浮层）压住 canvas 时，本帧不走 canvas：
+    // 否则只含 canvas 像素的帧会把 DOM 覆盖层整个盖掉（loading 变黑、弹窗消失）
+    const ov = probeDomOverlay(c, picked.rect)
+    if (ov && ov.hit) {
+      return Promise.resolve({
+        status: 'dom-overlay',
+        overlay: { covered: ov.covered, total: ov.total },
+        count: picked.count,
+        rect: picked.rect,
+        vp: picked.vp,
+      })
+    }
     // 取帧成功时附带 canvas 在本 frame 里的矩形与视口尺寸：游戏嵌在 iframe 时该帧只覆盖
     // iframe 区域，上层要据此把画面摆回视口正确位置（否则整屏拉伸 + 点击坐标偏移）
     const withGeom = (res) => {
@@ -329,6 +451,11 @@ export const CANVAS_FRAME_SOURCE = /* js */ `
     }
     return grabWorker(c, type, quality).then((r) => {
       if (r) return withGeom(r)
+      // Worker 不可用（CSP 等）走页面侧编码前，先做同样的空白帧判定
+      const st = brightnessStats(c)
+      if (isBlankStats(st)) {
+        return withGeom({ status: 'blank', w: c.width, h: c.height, bytes: 0 })
+      }
       return grabAsync(c, type, quality).then((res) => {
         // wdiag 告诉上层 Worker 为什么没生效（ok=生效；否则是具体原因）
         if (res && typeof res === 'object') res.wdiag = workerDiag || '未尝试（createImageBitmap 被跳过）'
