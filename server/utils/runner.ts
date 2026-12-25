@@ -4,6 +4,7 @@ import { parse as parseYaml } from 'yaml'
 import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { CANVAS_FRAME_SOURCE } from './canvas-frame'
+import { POINTER_PASSTHROUGH_SOURCE } from './pointer-passthrough'
 import { FrameRecorder } from './recorder'
 import { broadcastFrame, broadcastFrameBase, frameHash } from './frame-cache'
 import { installSharedHttpCache } from './http-cache'
@@ -102,6 +103,11 @@ async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Pr
     await context.addInitScript({ content: NET_GUARD_SOURCE })
     // 页内 canvas 取帧：注入主 canvas 选择 + toDataURL 辅助函数（并强制 preserveDrawingBuffer）
     if (FRAME_SOURCE === 'canvas') await context.addInitScript({ content: CANVAS_FRAME_SOURCE })
+    // 装饰层点击穿透：活动页 lottie 光效/引导手指 svg 会盖住按钮吞掉触摸，
+    // 仅在开启时注入（默认开；NUXT_DECORATIVE_PASSTHROUGH=0 关闭）
+    if (String((cfg as any).decorativePassthrough ?? '1') !== '0') {
+      await context.addInitScript({ content: POINTER_PASSTHROUGH_SOURCE })
+    }
     const page = await context.newPage()
     // 跨 Context 共享静态资源缓存：安装后本 Context 的静态 GET 由缓存统一接管，
     // 缓存的命中/去重/完整性校验/淘汰等细节全部封装在 installSharedHttpCache 内。
@@ -385,15 +391,28 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
     const parts: string[] = []
     for (const frame of session.page.frames()) {
       try {
-        // elementsFromPoint 用的是 frame 自身视口坐标：iframe 里的元素要减去 iframe 在主视口的偏移
+        // elementsFromPoint 用的是 frame 自身布局视口坐标；而 x/y 是主视口坐标。
+        // iframe 可能被 CSS transform: scale() 缩放（如 Cocos WebView 的 #webview-wrapper），
+        // boundingBox 给的是主视口里的显示尺寸，因此要按 frame.innerWidth/bb.width 还原缩放，
+        // 否则探测坐标会偏 ~1.7 倍，日志把实际命中的 svg/遮罩误报成按钮。
         let lx = x
         let ly = y
+        let scaleNote = ''
         if (frame !== session.page.mainFrame()) {
           try {
             const fe = await frame.frameElement()
             const bb = await fe.boundingBox()
             await fe.dispose?.().catch(() => {})
-            if (bb) { lx = x - bb.x; ly = y - bb.y }
+            if (bb && bb.width > 0 && bb.height > 0) {
+              const dim = await frame.evaluate(() => ({
+                w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio,
+              })) as { w: number; h: number; dpr: number } | null
+              const sx = (dim?.w || bb.width) / bb.width
+              const sy = (dim?.h || bb.height) / bb.height
+              lx = (x - bb.x) * sx
+              ly = (y - bb.y) * sy
+              scaleNote = ` [${dim?.w ?? '?'}×${dim?.h ?? '?'}@${dim?.dpr ?? '?'} 缩放${sx.toFixed(2)} 探测(${Math.round(lx)},${Math.round(ly)})]`
+            }
           } catch { /* 已卸载/取不到偏移：仍按主视口坐标探测 */ }
         }
         const r = await frame.evaluate(([px, py]: [number, number]) => {
@@ -417,7 +436,7 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
           const hit = clickable ? desc(clickable) : ''
           return { chain: list.slice(0, 3).map(desc).join(' > '), covers, hit, evtNote }
         }, [lx, ly] as [number, number]) as { chain: string; covers: number; hit: string; evtNote: string } | null
-        if (r) parts.push(`${shortUrl(frame.url())} [${r.chain} 覆盖${r.covers}%${r.hit ? ` 命中=${r.hit}` : ''}${r.evtNote}]`)
+        if (r) parts.push(`${shortUrl(frame.url())}${scaleNote} [${r.chain} 覆盖${r.covers}%${r.hit ? ` 命中=${r.hit}` : ''}${r.evtNote}]`)
       } catch { /* 跨域/已卸载 frame 跳过 */ }
     }
     if (!parts.length) return
