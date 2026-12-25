@@ -54,6 +54,14 @@ services:
       NUXT_FRAME_FPS: ${NUXT_FRAME_FPS:-10}
       NUXT_MAX_FRAME_FPS: ${NUXT_MAX_FRAME_FPS:-60}
       NUXT_SPARSE_FPS: ${NUXT_SPARSE_FPS:-2}
+      # 有人观看时（active）画面静止的保底帧率：原 2fps 采样间隔 500ms，游戏自动播放的
+      # 100~300ms 短特效（飞刀轨迹、倒计时、发牌动画）开头半段会整段漏掉；8fps ≈ 125ms
+      NUXT_ACTIVE_MIN_FPS: ${NUXT_ACTIVE_MIN_FPS:-8}
+      # 输入后禁止抓帧的静默窗口 ms（默认 0）：取消手势开头/抬手后的 120~150ms 画面盲区
+      NUXT_INPUT_QUIET_MS: ${NUXT_INPUT_QUIET_MS:-0}
+      # canvas 实时帧不含主页面 DOM：低频整屏截图作底图（ms），点击/输入后立即补刷
+      NUXT_BASE_REFRESH_MS: ${NUXT_BASE_REFRESH_MS:-1000}
+      NUXT_BASE_QUALITY: ${NUXT_BASE_QUALITY:-70}
       NUXT_BROWSERLESS_ENDPOINT: ws://browserless-1:3000
       # 三个常驻 Chrome 实例组成浏览器池：一个实例崩了只影响该实例上的 Context。
       NUXT_BROWSERLESS_ENDPOINTS: ${NUXT_BROWSERLESS_ENDPOINTS:-ws://browserless-1:3000,ws://browserless-2:3000,ws://browserless-3:3000}

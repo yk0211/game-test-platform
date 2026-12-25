@@ -258,6 +258,11 @@ export interface FrameGeom {
 /** WebSocket 服务端 → 客户端消息（控制类；帧为二进制直发） */
 export type WsServerMessage =
   | { type: 'frame_geom'; runId: string; deviceIdx: number; geom: FrameGeom }
+  /**
+   * 底图帧：整屏 JPEG（base64）。canvas 实时帧只含游戏 iframe 那块画布，
+   * 顶部导航/弹窗等主页面 DOM 不在其中；前端把底图铺满整屏后再把 canvas 帧叠上去。
+   */
+  | { type: 'frame_base'; runId: string; deviceIdx: number; data: string; at: number }
   | { type: 'event'; runId: string; deviceIdx: number; event: RunEvent }
   | { type: 'status'; runId: string; deviceIdx: number; status: DeviceStatus }
   | { type: 'rotation'; runId: string; deviceIdx: number; landscape: boolean }

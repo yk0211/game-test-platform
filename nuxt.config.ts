@@ -37,6 +37,21 @@ export default defineNuxtConfig({
     frameFps: 10,
     maxFrameFps: 60,
     sparseFps: 2,
+    // 有人观看时（active）画面静止的保底帧率（NUXT_ACTIVE_MIN_FPS）：
+    // 原用 sparseFps=2fps，500ms 才采样一次，游戏自动播放的 100~300ms 短特效（飞刀轨迹、
+    // 倒计时、发牌动画）开头半段会整段漏掉；默认 8fps 把发现延迟压到 ~125ms。
+    // 无人观看（仅录屏）仍用 sparseFps 省资源。
+    activeMinFps: 8,
+    // 输入后禁止抓帧的静默窗口 ms（NUXT_INPUT_QUIET_MS）：默认 0。
+    // canvas 抓帧异步 evaluate + Worker 编码，不占输入队列；保留静默会让手势开头/抬手后
+    // 出现 120~150ms 画面盲区（滑动残影、切割轨迹全丢）。需要回退旧行为时再调大。
+    inputQuietMs: 0,
+    // 底图刷新间隔 ms（NUXT_BASE_REFRESH_MS）：canvas 实时帧只含游戏 iframe 主画布，顶部导航/
+    // 弹窗/余额等主页面 DOM 不在其中；低频截一张整屏 JPEG 当底图，前端先铺底图再贴 canvas。
+    // 点击/输入后立即补刷，内容没变不重复广播。
+    baseRefreshMs: 1000,
+    // 底图 JPEG 质量（NUXT_BASE_QUALITY）
+    baseQuality: 70,
     // captureScreenshot 的 fromSurface：false=走页面视图抓帧（默认，避免多 Context 抓到白帧）；
     // true=从合成器 surface 抓帧，GPU 路径下可能更快，运行时用 NUXT_FRAME_FROM_SURFACE 覆盖。
     frameFromSurface: false,

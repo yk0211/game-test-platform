@@ -1,4 +1,4 @@
-import { bus, frameTopic } from './bus'
+import { bus, frameTopic, frameBaseTopic } from './bus'
 
 /**
  * 每路设备的最近一帧图像缓存（JPEG 实时帧 / WebP 静态截图）。
@@ -13,6 +13,16 @@ const lastHashes = new Map<string, number>()
 const frameTimes = new Map<string, number>()
 const MAX_ENTRIES = 64 // 3x JPEG 单帧约 300KB，64 张约 20MB 上限
 const FRAME_TTL_MS = 10 * 60_000
+
+/**
+ * 每路最近一张「底图」：整屏 JPEG base64，供 canvas 实时帧（只含游戏画布）合成在下方，
+ * 让顶部导航/弹窗等主页面 DOM 也出现在实时画面里。新订阅/回放末帧时需要一起补发。
+ */
+const lastBases = new Map<string, { data: string; at: number }>()
+const MAX_BASES = 32 // 2x 整屏 JPEG base64 约 150~250KB，32 张约 8MB 上限
+
+/** 底图缓存 key（与 frame topic 不同，直接用 runId:deviceIdx） */
+const baseKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
 
 /** 淘汰超时条目与最旧条目，保证末帧缓存有界 */
 function pruneFrames(now = Date.now()) {
@@ -29,6 +39,14 @@ function pruneFrames(now = Date.now()) {
     lastFrames.delete(oldest)
     lastHashes.delete(oldest)
     frameTimes.delete(oldest)
+  }
+  for (const [key, item] of lastBases) {
+    if (now - item.at > FRAME_TTL_MS) lastBases.delete(key)
+  }
+  while (lastBases.size > MAX_BASES) {
+    const oldest = lastBases.keys().next().value
+    if (oldest === undefined) break
+    lastBases.delete(oldest)
   }
 }
 
@@ -85,10 +103,31 @@ export function getLastFrame(runId: string, deviceIdx: number): Buffer | undefin
   return lastFrames.get(topic)
 }
 
+/** 广播一张底图（整屏 JPEG base64）并缓存为末值；新订阅时补发 */
+export function broadcastFrameBase(runId: string, deviceIdx: number, data: string): void {
+  const at = Date.now()
+  pruneFrames(at)
+  lastBases.set(baseKey(runId, deviceIdx), { data, at })
+  bus.emit(frameBaseTopic(runId, deviceIdx), { runId, deviceIdx, data, at })
+}
+
+/** 取某路最近一张底图；过期或无缓存返回 undefined */
+export function getLastFrameBase(runId: string, deviceIdx: number): { data: string; at: number } | undefined {
+  const key = baseKey(runId, deviceIdx)
+  const item = lastBases.get(key)
+  if (!item) return undefined
+  if (Date.now() - item.at > FRAME_TTL_MS) {
+    lastBases.delete(key)
+    return undefined
+  }
+  return item
+}
+
 /** 清除某路的末帧与指纹缓存（失败收尾/重试时调用，避免旧画面的指纹影响新一轮） */
 export function clearFrameCache(runId: string, deviceIdx: number): void {
   const topic = frameTopic(runId, deviceIdx)
   lastFrames.delete(topic)
   lastHashes.delete(topic)
   frameTimes.delete(topic)
+  lastBases.delete(baseKey(runId, deviceIdx))
 }

@@ -43,6 +43,8 @@ export const consoleViewerTopic = (runId: string, deviceIdx: number) => `console
 export const netLatencyTopic = (runId: string, deviceIdx: number) => `net-latency:${runId}:${deviceIdx}`
 /** 帧几何通道：frame-geom:<runId>:<deviceIdx>（当前帧在视口里的真实矩形，变化时才广播） */
 export const frameGeomTopic = (runId: string, deviceIdx: number) => `frame-geom:${runId}:${deviceIdx}`
+/** 底图帧通道：frame-base:<runId>:<deviceIdx>（整屏 JPEG base64，canvas 实时帧下方的 DOM 底图） */
+export const frameBaseTopic = (runId: string, deviceIdx: number) => `frame-base:${runId}:${deviceIdx}`
 
 /** 各 topic 的 payload interface：emit 与 on 两侧共享同一份形状，不再靠注释约定 */
 export interface TopicPayloadMap {
@@ -55,6 +57,7 @@ export interface TopicPayloadMap {
   commandResult: { requestId: string; ok: boolean; text?: string; error?: string; details?: string[] }
   viewer: { runId: string; deviceIdx: number; count: number }
   frameGeom: { runId: string; deviceIdx: number; geom: FrameGeom }
+  frameBase: { runId: string; deviceIdx: number; data: string; at: number }
   finish: void
 }
 

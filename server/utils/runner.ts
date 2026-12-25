@@ -5,7 +5,7 @@ import { COCOS_BRIDGE_SOURCE } from './cocos-bridge'
 import { NET_GUARD_SOURCE } from './net-guard'
 import { CANVAS_FRAME_SOURCE } from './canvas-frame'
 import { FrameRecorder } from './recorder'
-import { broadcastFrame, frameHash } from './frame-cache'
+import { broadcastFrame, broadcastFrameBase, frameHash } from './frame-cache'
 import { installSharedHttpCache } from './http-cache'
 import { acquireBrowserContext, onBrowserFailure } from './browser-pool'
 import { bus, emitTopic, onTopic, offTopic, eventTopic, statusTopic, rotationTopic, takeoverTopic, takeoverResultTopic, commandTopic, commandResultTopic, viewerTopic, viewerCount, consoleViewerCount, setNetLatency, setFrameGeom } from './bus'
@@ -62,8 +62,13 @@ const FRAME_FPS = Math.max(1, Number(cfg.frameFps) || 4)
 const SPARSE_FPS = Math.max(1, Number(cfg.sparseFps) || 2)
 /** 自适应上限：画面持续变化时可升到该帧率；实际仍受单帧编码耗时限制 */
 const MAX_FRAME_FPS = Math.max(FRAME_FPS, Number(cfg.maxFrameFps) || 12)
-/** 画面静止时降到该保底帧率，避免突然变化后要等太久才抓到第一帧 */
-const MIN_FRAME_FPS = SPARSE_FPS
+/**
+ * 有人观看（active）时画面静止的保底帧率（NUXT_ACTIVE_MIN_FPS）：
+ * 原下限 SPARSE_FPS=2fps 意味着画面每 500ms 才被看一次，游戏自动播放的短特效
+ * （开局倒计时、飞刀/发射物、发牌动画等 100~300ms）开头半段会整段落在采样盲区。
+ * 无人观看（sparse，仅供录屏）仍用 SPARSE_FPS 省资源。
+ */
+const ACTIVE_MIN_FPS = Math.max(SPARSE_FPS, Number((cfg as any).activeMinFps) || 8)
 /**
  * 页内 canvas 取帧的帧率上限（NUXT_CANVAS_MAX_FPS）：
  * toBlob 编码已在后台线程，但每帧仍有快照拷贝 + base64 序列化/回传，给游戏线程留余量。
@@ -71,6 +76,15 @@ const MIN_FRAME_FPS = SPARSE_FPS
 const CANVAS_MAX_FPS = Math.max(1, Number((cfg as any).canvasMaxFps) || 30)
 /** canvas 取帧在途上限（NUXT_CANVAS_INFLIGHT）：toBlob 已异步编码，双并发可把单路 ~30fps 提到 ~45fps */
 const CANVAS_INFLIGHT = Math.min(4, Math.max(1, Number((cfg as any).canvasInflight) || 1))
+/**
+ * 底图刷新间隔 ms（NUXT_BASE_REFRESH_MS）：canvas 实时帧只含游戏 iframe 主画布，
+ * 主页面顶部导航/弹窗/余额等 DOM 不在帧里；低频抓一张整屏 JPEG 当底图，前端铺底图再贴 canvas。
+ * 点击/输入后立即补刷，静止时按该间隔兜底刷新（内容没变不重复广播）。
+ */
+const BASE_REFRESH_MS = Math.max(300, Number((cfg as any).baseRefreshMs) || 1000)
+const BASE_QUALITY = Math.max(30, Math.min(90, Number((cfg as any).baseQuality) || 70))
+/** 主页面 DOM 覆盖层检测轮询间隔 ms */
+const OVERLAY_POLL_MS = 250
 
 /** 从 Chrome 池租用一个隔离 Context，并按设备画像做模拟。 */
 async function openSession(device: DeviceProfile, deviceIdx = 0, runId = ''): Promise<Session> {
@@ -271,20 +285,19 @@ async function runConfiguredCommand(
  */
 /**
  * 输入保护分档：
- * - touch：touchStart/touchEnd 这类短手势怕被抓帧拉长间隔，保留 800ms 停抓窗口。
- * - drag：持续滑动不再整段停抓，改由抓帧侧按手势帧率 + 编码耗时限速，画面才能跟手更新。
- * - key/IME：离散输入用 120ms 短保护即可。
+ * - touch：touchStart/touchEnd 这类短手势
+ * - drag：持续滑动
+ * - key/IME：离散输入
+ * 三档的保护时长统一由 NUXT_INPUT_QUIET_MS 控制，默认 0（不静默）。
+ * 历史上抓帧会阻塞输入队列，所以抬手/点击后要静默 120~150ms 才抓下一帧；现在 canvas 抓帧
+ * 是异步 evaluate + Worker 编码，不占输入队列，这段静默只会让「滑动残影 / 切割粒子 /
+ * 飞刀轨迹」这类 100~300ms 的短特效整段错过，因此默认取消；需要回退旧行为时可调大该配置。
  */
 type InputKind = 'touch' | 'drag' | 'key'
 const inputActivity = new Map<string, { at: number; quiet: number; kind: InputKind }>()
-/**
- * 按下保护窗口。原为 800ms：抓帧占输入队列时怕拖长手势；现在 canvas 抓帧异步且不占输入队列，
- * 800ms 只会让「点击/长按」期间画面停更再跳变，看起来就是点击卡顿，故压到 150ms。
- */
-const TOUCH_QUIET_MS = 150
-const KEY_QUIET_MS = 120
-/** 手势补帧目标上限：跟随配置的最大帧率，不为了跟手把编码队列打满 */
-const GESTURE_FRAME_FPS = 20
+const INPUT_QUIET_MS = Math.max(0, Number((cfg as any).inputQuietMs) || 0)
+const TOUCH_QUIET_MS = INPUT_QUIET_MS
+const KEY_QUIET_MS = INPUT_QUIET_MS
 
 /** 每设备一条输入串行队列的 key：只保证 drag 的 start/move/end 顺序，不再混入截图。 */
 const inputKey = (runId: string, deviceIdx: number) => `${runId}:${deviceIdx}`
@@ -302,6 +315,8 @@ const isInputActive = (runId: string, deviceIdx: number) => {
 const inputFrameKickers = new Map<string, () => void>()
 /** 持续滑动时把帧率抬到手势档并安排下一帧（由帧循环注册） */
 const gestureFrameKickers = new Map<string, () => void>()
+/** 输入后补刷整屏底图的回调（由帧循环注册）：点击可能触发主页面 DOM 弹窗/余额变化 */
+const baseRefreshKickers = new Map<string, (delayMs?: number) => void>()
 
 function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, device: DeviceProfile): () => void {
   const deviceHasTouch = device.descriptor.hasTouch
@@ -550,11 +565,15 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
    */
   function dispatchInput(action: string, job: InputJob) {
     const inGesture = action === 'dragStart' || action === 'dragMove' || action === 'dragEnd' || action === 'swipe'
-    // 只有 start/end 这类短手势需要 800ms 停抓保护；持续 move 只标记 drag 并请求手势补帧。
+    // 持续 move 只标记 drag；start/end/swipe 标记 touch（时长由 INPUT_QUIET_MS 决定，默认 0）
     const kind: InputKind = action === 'dragMove' ? 'drag' : inGesture ? 'touch' : 'key'
     markInput(run.id, deviceIdx, kind)
     if (!inGesture) kickFrameAfterKey()
-    else if (action === 'dragMove') gestureFrameKickers.get(inputKey(run.id, deviceIdx))?.()
+    // 手势从按下那一刻就拉满帧率（原仅 dragMove 拉、且上限固定 20fps，滑动开头的 150ms 和拖尾都会被削掉）
+    else gestureFrameKickers.get(inputKey(run.id, deviceIdx))?.()
+    // 点击/按键/抬手可能改变主页面 DOM（弹窗、余额、页签）：稍后补刷一次整屏底图（多次输入自动合并）；
+    // 拖动中的高频 move 不逐次触发，等抬手后统一补刷
+    if (action !== 'dragMove') baseRefreshKickers.get(inputKey(run.id, deviceIdx))?.(250)
     submitInput(job)
   }
 
@@ -956,6 +975,8 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         run: async () => {
           await focusEditable(session.page, kickerKey)
           await session.page.keyboard.insertText(msg.text!)
+          markInput(run.id, deviceIdx, 'key')
+          kickFrameAfterKey()
         },
       })
     } else if (msg.action === 'tap' && msg.x !== undefined && msg.y !== undefined) {
@@ -963,6 +984,9 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
         run: async () => {
           await tapAt(session.page, deviceHasTouch, msg.x!, msg.y!)
           void probeClick(msg.x!, msg.y!, 'tap')
+          // 点击真正落到页面后再补一帧：点击触发的第一帧视觉反馈（弹窗/切开/特效）不被漏掉
+          markInput(run.id, deviceIdx, 'key')
+          kickFrameAfterKey()
         },
       })
     } else if (msg.action === 'swipe'
@@ -988,6 +1012,8 @@ function attachTakeover(run: RunRecord, session: Session, deviceIdx: number, dev
           const isControlKey = /^(Enter|Tab|Backspace|Delete|Escape|Esc|Arrow(Up|Down|Left|Right)|Home|End|PageUp|PageDown|Space|F\d{1,2}|Control|Shift|Alt|Meta)$/i.test(key)
           if (isControlKey) await session.page.keyboard.press(key)
           else await session.page.keyboard.type(key)
+          markInput(run.id, deviceIdx, 'key')
+          kickFrameAfterKey()
         },
       })
     }
@@ -1550,6 +1576,7 @@ export async function executeDeviceRun(
     inputActivity.delete(inputKey(runId, deviceIdx))
     inputFrameKickers.delete(inputKey(runId, deviceIdx))
     gestureFrameKickers.delete(inputKey(runId, deviceIdx))
+    baseRefreshKickers.delete(inputKey(runId, deviceIdx))
     clearFocusedFrame(inputKey(runId, deviceIdx))
   })
   let session: Session | null = null
@@ -1586,6 +1613,8 @@ export async function executeDeviceRun(
     let frameSeq = 0
     let lastAppliedSeq = 0
     let lastDispatchAt = 0
+    /** 已排定的下一帧预计触发时刻（ms）：手势/输入补帧据此判断要不要把静止档排下的低频定时器提前 */
+    let frameDueAt = 0
     let sessionDead = false
     // 自适应状态：画面连续变化升频、连续静止降频；由在途上限自然限流，不再用单帧耗时封顶
     let currentFps = FRAME_FPS
@@ -1600,6 +1629,7 @@ export async function executeDeviceRun(
 
     const stopFrameTimer = () => {
       if (frameTimer) { clearTimeout(frameTimer); frameTimer = null }
+      frameDueAt = 0
     }
 
     const markDead = (reason: string) => {
@@ -1634,12 +1664,13 @@ export async function executeDeviceRun(
       if (frameTimer || sessionDead || frameMode === 'paused' || inflightFrames >= inflightLimit()) return
       const interval = 1000 / currentFps
       const wait = Math.max(0, interval - (Date.now() - lastDispatchAt))
+      frameDueAt = Date.now() + wait
       frameTimer = scope.trackTimer(setTimeout(grabFrame, wait))
     }
 
     /**
-     * 键盘输入后的补帧：帧率拉回起始值、重置静止计数，
-     * 等按键的短静默期过去后立刻抓一帧，让输入结果及时显示。
+     * 离散输入（点击/键盘/粘贴）后的补帧：帧率拉回上限、重置静止计数，静默期结束立刻抓一帧。
+     * KEY_QUIET_MS 现为 0：定时器 0ms 触发，点击触发的弹窗/切开/伤害数字从第一帧就能看到。
      */
     inputFrameKickers.set(inputKey(runId, deviceIdx), () => {
       if (sessionDead || frameMode === 'paused') return
@@ -1648,18 +1679,24 @@ export async function executeDeviceRun(
       currentFps = Math.max(currentFps, fpsCap())
       sameFrames = 0
       stopFrameTimer()
-      frameTimer = scope.trackTimer(setTimeout(grabFrame, KEY_QUIET_MS + 20))
+      frameTimer = scope.trackTimer(setTimeout(grabFrame, KEY_QUIET_MS))
     })
 
+    /** 底图补刷：点击/拖动/键盘后主页面 DOM（弹窗/余额/页签）可能变化，稍后重截整屏底图 */
+    baseRefreshKickers.set(inputKey(runId, deviceIdx), (delayMs = 250) => scheduleBaseSoon(delayMs))
+
     /**
-     * 滑动补帧：把帧率抬到手势档并立即安排下一帧。
-     * 与键盘补帧不同，这里不 stopFrameTimer——持续 move 会不断调用，
-     * 重排计时器反而可能让本轮抓帧永远等不到执行。
+     * 滑动补帧：帧率直接拉满当前帧源上限（原固定 20fps 会把拖尾轨迹削成 1/3 帧）。
+     * 静止降频时可能已经排了一把 125ms 后的低频定时器——若比满速间隔更晚，先提前重排，
+     * 否则手势开头这 100ms 仍然没有新帧（滑出轨迹的第一步看不到）。
+     * 不能用无条件 stopFrameTimer：持续 move 每 8~16ms 调用一次，重排会让定时器永不触发。
      */
     gestureFrameKickers.set(inputKey(runId, deviceIdx), () => {
       if (sessionDead || frameMode === 'paused') return
-      currentFps = Math.max(currentFps, Math.min(fpsCap(), GESTURE_FRAME_FPS))
+      currentFps = Math.max(currentFps, fpsCap())
       sameFrames = 0
+      const interval = 1000 / currentFps
+      if (frameTimer && frameDueAt - Date.now() > interval + 4) stopFrameTimer()
       scheduleFrame()
     })
 
@@ -1702,18 +1739,86 @@ export async function executeDeviceRun(
     const CANVAS_RETRY_MS = 60_000
     /** 未定位到 canvas 时的全量探测最小间隔：探测一次较贵（遍历全部 frame），不能用抓帧频率去扫 */
     const CANVAS_PROBE_MS = 2_000
-    // canvas 取帧（toBlob 异步编码）时给游戏线程留余量：上限压到 CANVAS_MAX_FPS；截图兜底用全局上限
-    const fpsCap = () => (useScreenshotSource ? MAX_FRAME_FPS : Math.min(MAX_FRAME_FPS, CANVAS_MAX_FPS))
+    // ---- 底图（整屏截图）+ 主页面 DOM 覆盖层检测 ----
+    // canvas 实时帧只含游戏 iframe 的主画布，顶部导航/弹窗/余额等主页面 DOM 不在其中。
+    // 低频抓一张整屏 JPEG 当底图，前端先铺底图再贴 canvas 帧：游戏区维持 canvas 的 30fps 低延迟，
+    // 主页面 DOM 也能显示。若主页面有 DOM 覆盖层（登录框/活动弹窗/loading 遮罩）压在 canvas 上，
+    // canvas 帧会把它盖住，因此检测到覆盖层时临时切回整屏截图，覆盖层消失后先刷新底图再恢复 canvas 帧。
+    type CanvasMainInfo = {
+      rect: { x: number; y: number; w: number; h: number }
+      frameBox?: { x: number; y: number; w: number; h: number }
+      url: string
+    }
+    let lastCanvasInfo: CanvasMainInfo | null = null
+    let overlayActive = false
+    let overlayLastHit = false
+    let overlayConsec = 0
+    let overlayChecking = false
+    let baseInflight = false
+    let baseForcePending = false
+    let baseLastAt = 0
+    let baseLastHash = 0
+    let baseKickTimer: ReturnType<typeof setTimeout> | null = null
+    let needBaseBeforeCanvas = false
+
+    const canBaseCapture = () =>
+      !sessionDead && !useScreenshotSource && !overlayActive && !!canvasTarget && frameMode !== 'paused'
+
+    /** 抓一张整屏 JPEG 作底图并广播；force=true 时忽略内容去重（切源/几何变化/覆盖层消失后必须重发） */
+    const captureBaseNow = async (force = false): Promise<void> => {
+      if (!canBaseCapture()) return
+      if (baseInflight) { if (force) baseForcePending = true; return }
+      baseInflight = true
+      baseLastAt = Date.now()
+      try {
+        const shot = await session!.captureCdp.send('Page.captureScreenshot', {
+          format: 'jpeg', quality: BASE_QUALITY,
+          fromSurface: FRAME_FROM_SURFACE, captureBeyondViewport: false, optimizeForSpeed: true,
+          ...(frameClip ? { clip: frameClip } : {}),
+        }) as { data?: string }
+        if (shot.data && !sessionDead && !overlayActive && !useScreenshotSource) {
+          const h = frameHash(Buffer.from(shot.data, 'base64'))
+          if (force || h !== baseLastHash) {
+            baseLastHash = h
+            broadcastFrameBase(run.id, deviceIdx, shot.data)
+          }
+        }
+      } catch { /* 导航/切覆盖层瞬间可能失败，下一次定时再刷 */ }
+      finally {
+        baseInflight = false
+        if (baseForcePending) {
+          baseForcePending = false
+          scheduleBaseSoon(120, true)
+        }
+      }
+    }
+
+    /** 合并式底图补刷：连点/拖动期间只保留最后一次定时，避免每 16ms 截一张整屏 */
+    const scheduleBaseSoon = (delayMs = 120, force = false) => {
+      if (sessionDead) return
+      if (force) baseForcePending = true
+      if (baseKickTimer) clearTimeout(baseKickTimer)
+      baseKickTimer = scope.trackTimer(setTimeout(() => {
+        baseKickTimer = null
+        if (!canBaseCapture()) return
+        const f = baseForcePending
+        baseForcePending = false
+        void captureBaseNow(f)
+      }, Math.max(0, delayMs)))
+    }
+
+    // canvas 取帧（toBlob 异步编码）时给游戏线程留余量：上限压到 CANVAS_MAX_FPS；截图兜底/覆盖层整屏帧用全局上限
+    const fpsCap = () => (useScreenshotSource || overlayActive ? MAX_FRAME_FPS : Math.min(MAX_FRAME_FPS, CANVAS_MAX_FPS))
     // canvas 取帧编码已异步（toBlob/Worker），允许少量并发把吞吐拉到 40fps+；
-    // 走截图兜底时用 FRAME_INFLIGHT。未定位到 canvas 时都走截图兜底。
-    const inflightLimit = () => (useScreenshotSource || !canvasTarget ? FRAME_INFLIGHT : CANVAS_INFLIGHT)
+    // 走截图兜底/覆盖层整屏截图时用 FRAME_INFLIGHT。未定位到 canvas 时都走截图兜底。
+    const inflightLimit = () => (useScreenshotSource || overlayActive || !canvasTarget ? FRAME_INFLIGHT : CANVAS_INFLIGHT)
 
     /**
      * 帧几何同步：canvas 源抓到的帧只含游戏 iframe 那块 canvas（实测 440×841，视口是 440×956），
      * 并不覆盖整屏。这里把 canvas 矩形换算到主 frame 视口坐标并广播给前端，前端据此把帧画到
      * 正确位置（画面不再拉伸，点击坐标随之对齐）；截图源/无法换算时按整屏广播。
      */
-    let canvasOffsetCache: { frame: any; key: string; x: number; y: number } | null = null
+    let canvasOffsetCache: { frame: any; key: string; x: number; y: number; w: number; h: number } | null = null
     let mainVpCache = { at: 0, vw: 0, vh: 0 }
     let lastGeomKey = ''
     let geomChain: Promise<void> = Promise.resolve()
@@ -1740,13 +1845,15 @@ export async function executeDeviceRun(
           if (!canvasOffsetCache || canvasOffsetCache.frame !== frame || canvasOffsetCache.key !== key) {
             let x = 0
             let y = 0
+            let w = 0
+            let h = 0
             try {
               const el = await frame.frameElement()
               const bb = await el.boundingBox()
               await el.dispose?.().catch(() => {})
-              if (bb) { x = bb.x; y = bb.y }
+              if (bb) { x = bb.x; y = bb.y; w = bb.width; h = bb.height }
             } catch { /* 取不到偏移时退回整屏相对坐标（旧行为） */ }
-            canvasOffsetCache = { frame, key, x, y }
+            canvasOffsetCache = { frame, key, x, y, w, h }
           }
           if (canvasOffsetCache && canvasOffsetCache.frame === frame) {
             ox = canvasOffsetCache.x
@@ -1754,6 +1861,15 @@ export async function executeDeviceRun(
           }
         }
         geom = { x: ox + rc.x, y: oy + rc.y, w: rc.w, h: rc.h, vw: mv.vw, vh: mv.vh }
+        // 记录主视口里的 canvas 矩形与宿主 iframe 盒子，供覆盖层检测判断「该位置最上层是否还是游戏本体」
+        const isIframe = frame !== session!.page.mainFrame()
+        lastCanvasInfo = {
+          rect: { x: geom.x, y: geom.y, w: geom.w, h: geom.h },
+          frameBox: isIframe && canvasOffsetCache && canvasOffsetCache.frame === frame
+            ? { x: canvasOffsetCache.x, y: canvasOffsetCache.y, w: canvasOffsetCache.w, h: canvasOffsetCache.h }
+            : undefined,
+          url: session!.page.url(),
+        }
       } else {
         geom = { x: 0, y: 0, w: mv.vw, h: mv.vh, vw: mv.vw, vh: mv.vh }
       }
@@ -1761,6 +1877,8 @@ export async function executeDeviceRun(
       if (key === lastGeomKey) return
       lastGeomKey = key
       setFrameGeom(run.id, deviceIdx, geom)
+      // canvas 几何变化（进游戏/旋转/布局变化）后旧底图与新矩形不再匹配：下一帧广播前必须强制刷新底图
+      if (source === 'canvas') needBaseBeforeCanvas = true
       // 几何变化打一条日志（切帧源/布局变化时才出现），方便对照点击偏移是否已对齐
       emitEvent(run, dr, deviceIdx, {
         ts: Date.now(), level: 'info', type: 'frame_source',
@@ -1771,6 +1889,106 @@ export async function executeDeviceRun(
     const enqueueFrameGeom = (source: 'canvas' | 'screenshot', grab?: CanvasGrab): Promise<void> => {
       geomChain = geomChain.then(() => syncFrameGeom(source, grab)).catch(() => {})
       return geomChain
+    }
+
+    /**
+     * 主页面 DOM 覆盖层检测：在 canvas 矩形内均匀采样若干点，用 elementsFromPoint 看最上层元素
+     * 是否仍是游戏本体（iframe 或主 frame 的 canvas）。登录框/活动弹窗/loading 遮罩等压在上面时
+     * 采样点被别的元素挡住，命中比例升高 → 临时切整屏截图；覆盖层消失（连续两次未命中）再恢复 canvas。
+     * 同时检查游戏宿主是否还在 DOM 里，退出游戏/路由切换后清空状态避免卡在覆盖层模式。
+     */
+    const checkOverlayOnce = async (): Promise<void> => {
+      const info = lastCanvasInfo
+      if (overlayChecking || sessionDead || useScreenshotSource || frameMode === 'paused' || !info) return
+      if (session!.page.url() !== info.url) {
+        // 主 frame 导航后旧 canvas/iframe 已失效：清空几何，等待新 canvas 帧重新建立
+        lastCanvasInfo = null
+        overlayLastHit = false
+        overlayConsec = 0
+        if (overlayActive) {
+          overlayActive = false
+          sameFrames = 0
+          currentFps = fpsCap()
+          stopFrameTimer()
+          scheduleFrame()
+        }
+        return
+      }
+      overlayChecking = true
+      let timer: ReturnType<typeof setTimeout> | null = null
+      try {
+        const p = session!.page.evaluate((arg: {
+          rect: { x: number; y: number; w: number; h: number }
+          frameBox: { x: number; y: number; w: number; h: number } | null
+        }) => {
+          const same = (el: Element, b: { x: number; y: number; w: number; h: number }) => {
+            const r = el.getBoundingClientRect()
+            return Math.abs(r.left - b.x) <= 6 && Math.abs(r.top - b.y) <= 6 && Math.abs(r.width - b.w) <= 8 && Math.abs(r.height - b.h) <= 8
+          }
+          const box = arg.frameBox || arg.rect
+          const hosts = Array.from(document.querySelectorAll(arg.frameBox ? 'iframe' : 'canvas')) as HTMLElement[]
+          const exists = hosts.some(el => same(el, box))
+          if (!exists) return { covered: 0, total: 0, exists: false }
+          const cols = 4
+          const rows = 6
+          let covered = 0
+          let total = 0
+          for (let i = 0; i < cols; i++) {
+            for (let j = 0; j < rows; j++) {
+              const x = arg.rect.x + arg.rect.w * (0.12 + 0.76 * (i + 0.5) / cols)
+              const y = arg.rect.y + arg.rect.h * (0.1 + 0.8 * (j + 0.5) / rows)
+              if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) continue
+              total++
+              const stack = document.elementsFromPoint(x, y)
+              const top = stack[0]
+              const ok = !!top && top.tagName === (arg.frameBox ? 'IFRAME' : 'CANVAS') && same(top, box)
+              if (!ok) covered++
+            }
+          }
+          return { covered, total, exists: true }
+        }, { rect: info.rect, frameBox: info.frameBox || null }) as Promise<{ covered: number; total: number; exists: boolean }>
+        const r = await Promise.race([
+          p,
+          new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 600) }),
+        ])
+        if (!r || sessionDead) return
+        if (!r.exists) {
+          // 游戏 iframe/canvas 已从主页面移除（退出游戏/路由切换）：清掉覆盖层状态，交给常规 canvas 探测
+          lastCanvasInfo = null
+          overlayLastHit = false
+          overlayConsec = 0
+          if (overlayActive) {
+            overlayActive = false
+            sameFrames = 0
+            currentFps = fpsCap()
+            stopFrameTimer()
+            scheduleFrame()
+          }
+          return
+        }
+        // 24 个采样点里 ≥2 个被盖住（约 8% 面积）即视为存在覆盖层；连续两次同结果才切换，避免动画抖动
+        const hit = r.covered >= 2
+        if (hit === overlayLastHit) overlayConsec++
+        else { overlayLastHit = hit; overlayConsec = 1 }
+        if (overlayConsec >= 2 && hit !== overlayActive) {
+          overlayActive = hit
+          if (!hit) needBaseBeforeCanvas = true
+          emitEvent(run, dr, deviceIdx, {
+            ts: Date.now(), level: 'info', type: 'frame_source',
+            text: hit
+              ? `主页面 DOM 覆盖层出现（${r.covered}/${r.total} 个采样点被遮挡）：实时帧临时切为整屏截图，覆盖层消失后恢复 canvas`
+              : '主页面 DOM 覆盖层已消失：恢复页内 canvas 取帧（先刷新底图）',
+          })
+          sameFrames = 0
+          currentFps = fpsCap()
+          stopFrameTimer()
+          scheduleFrame()
+        }
+      } catch { /* 导航/关闭瞬间 evaluate 失败，下一轮再查 */ }
+      finally {
+        if (timer) clearTimeout(timer)
+        overlayChecking = false
+      }
     }
 
     const SHORT_URL = (u: string) => (u.replace(/^https?:\/\//, '').split('?')[0].slice(0, 60) || 'about:blank')
@@ -1929,9 +2147,11 @@ export async function executeDeviceRun(
           let actualSource: 'canvas' | 'screenshot' = 'screenshot'
           /** 本帧 canvas 抓取结果（仅 canvas 源成功时有值），供帧几何换算用 */
           let geomGrab: CanvasGrab | undefined
-          if (!useScreenshotSource) {
+          if (!useScreenshotSource && !overlayActive) {
             const grab = await grabCanvasData()
             data = grab.data
+            // 覆盖层检测可能在 evaluate 期间把帧源切到整屏截图：本帧丢弃 canvas 结果，改走下方截图路径
+            if (overlayActive) data = undefined
             if (data) {
               actualSource = 'canvas'
               geomGrab = grab
@@ -1980,22 +2200,30 @@ export async function executeDeviceRun(
             // 并发抓帧可能后发先至：只应用序号更新的一帧，旧帧直接丢弃
             if (seq <= lastAppliedSeq) return
             lastAppliedSeq = seq
+            // 覆盖层刚出现：丢弃已抓到的 canvas 帧（下一帧改走整屏截图），避免弹窗被 canvas 多盖一帧
+            if (actualSource === 'canvas' && overlayActive) return
             // 帧几何同步：canvas 帧矩形变化 / 切帧源时广播给前端，修正整屏拉伸与点击坐标偏移
             // （排在本帧广播之前 await，保证前端拿到首帧时几何已就位）
             await enqueueFrameGeom(actualSource, geomGrab)
+            // 首次进游戏/切回 canvas/几何变化/覆盖层消失：先抓一张新底图再广播首帧，
+            // 保证前端拿到 canvas 帧时顶部 DOM 底图已经就位（不出现黑带或旧弹窗残影）
+            if (actualSource === 'canvas' && needBaseBeforeCanvas) {
+              needBaseBeforeCanvas = false
+              await captureBaseNow(true)
+            }
             const buf = Buffer.from(data, 'base64')
-            // 内容变化驱动：连续 3 帧一致视为静止并降频，任一帧不同立刻升频。
+            // 内容变化驱动：连续 3 帧一致视为静止并降频，任一帧不同立刻升到上限。
             // 以画面实际变化为准，游戏渲染 60fps 但画面静止时不会白抓。
             const h = frameHash(buf)
+            const floor = frameMode === 'active' ? ACTIVE_MIN_FPS : SPARSE_FPS
             if (h === lastFrameHash) {
-              if (++sameFrames >= 3) currentFps = Math.max(MIN_FRAME_FPS, currentFps / 1.5)
+              // 静止降频但不低于 floor：有观看者时保底 ACTIVE_MIN_FPS，避免 2fps 的 500ms 盲区
+              if (++sameFrames >= 3) currentFps = Math.max(floor, currentFps / 1.5)
             } else {
-              // 画面从静止（低频）恢复变化（典型：点击触发游戏动画）：直接跳到上限。
-              // 原来按 1.5x 逐帧爬升，2fps 起步要 7 帧（间隔越来越短也 > 1s）才回满速，界面看起来就是点击后卡顿/跳帧。
-              const cap = frameMode === 'active' ? fpsCap() : SPARSE_FPS
-              const wasIdle = currentFps <= (frameMode === 'active' ? FRAME_FPS : SPARSE_FPS)
+              // 画面一变就直接拉满：原来从静止按 1.5x 逐帧爬升，或起始只跑 FRAME_FPS(10)，
+              // 动画/特效开头的几帧（轨迹、粒子、弹窗）还没爬到满速就已经播完了
               sameFrames = 0
-              currentFps = Math.min(cap, wasIdle ? cap : currentFps * 1.5)
+              currentFps = frameMode === 'active' ? fpsCap() : SPARSE_FPS
             }
             lastFrameHash = h
             captureMs = Date.now() - startedAt
@@ -2043,7 +2271,7 @@ export async function executeDeviceRun(
         }
         emitEvent(run, dr, deviceIdx, {
           ts: Date.now(), level: 'info', type: 'frame_mode',
-          text: `帧策略：${desired === 'active' ? `自适应 ${MIN_FRAME_FPS}~${fpsCap()}fps ${FRAME_FORMAT.toUpperCase()} ${effDpr(device)}x` : desired === 'sparse' ? `稀疏 ${SPARSE_FPS}fps（无观看者，保留录屏）` : '暂停（无观看者且未录制）'}`,
+          text: `帧策略：${desired === 'active' ? `自适应 ${ACTIVE_MIN_FPS}~${fpsCap()}fps ${FRAME_FORMAT.toUpperCase()} ${effDpr(device)}x` : desired === 'sparse' ? `稀疏 ${SPARSE_FPS}fps（无观看者，保留录屏）` : '暂停（无观看者且未录制）'}`,
         })
       }).catch((e: any) => {
         console.error(`[frame] 切换帧策略失败 run=${runId} idx=${deviceIdx}: ${e?.message || e}`)
@@ -2127,6 +2355,19 @@ export async function executeDeviceRun(
         text: `实时帧降采样 ${actual.dpr}x → ${liveDpr}x（静态截图仍 ${capped}x）`,
       })
     }
+
+    // 主页面 DOM 覆盖层轮询：弹窗/遮罩压在游戏画布上时临时切整屏截图，消失后先刷新底图再恢复 canvas
+    scope.trackTimer(setInterval(() => { void checkOverlayOnce() }, OVERLAY_POLL_MS))
+
+    // 底图定时刷新：canvas 帧不含主页面 DOM，低频截一张整屏 JPEG 垫底；
+    // 内容没变不重发（captureBaseNow 内部按帧指纹去重），点击/输入后另有即时补刷。
+    scope.trackTimer(setInterval(() => {
+      if (sessionDead || frameMode === 'paused' || !canBaseCapture()) return
+      // 无人观看但录制的稀疏档降到 5s 一次，减少后台编码开销
+      const every = frameMode === 'active' || viewers > 0 ? BASE_REFRESH_MS : Math.max(BASE_REFRESH_MS, 5000)
+      if (baseInflight || Date.now() - baseLastAt < every) return
+      void captureBaseNow()
+    }, 300))
 
     // 每 5s 被动采样一次网络延迟：只走 WS 内存通道，不写 RunRecord/磁盘
     let samplingNet = false

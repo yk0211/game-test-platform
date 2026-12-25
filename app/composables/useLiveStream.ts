@@ -76,8 +76,45 @@ export function useLiveStream(
    * drawImage 缩放成本可接受。
    */
   let ctx2d: CanvasRenderingContext2D | null = null
+  /**
+   * 底图：主页面整屏截图（含顶部导航/弹窗/余额等 canvas 以外的 DOM）。
+   * 服务端低频推 frame_base；canvas 子区域帧绘制时先铺底图再贴 canvas，顶部就不再是黑带。
+   */
+  let baseBitmap: ImageBitmap | null = null
+  let baseDecodeSeq = 0
+  /** 最近一帧原始数据与它到达时的几何快照：底图解码完成后按同一几何重绘一次 */
+  let lastFrameBlob: Blob | null = null
+  let lastFrameGeom: FrameGeom | null = null
+
+  function base64ToBlob(b64: string, type: string): Blob {
+    const bin = atob(b64)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return new Blob([bytes], { type })
+  }
+
+  /** 收到服务端底图：异步解码并替换缓存，随后用末帧重绘一次让新底图立即生效 */
+  function applyBaseFrame(b64: string) {
+    const seq = ++baseDecodeSeq
+    let blob: Blob
+    try {
+      blob = base64ToBlob(b64, 'image/jpeg')
+    } catch { return }
+    createImageBitmap(blob).then((bmp) => {
+      if (seq !== baseDecodeSeq) { bmp.close(); return }
+      baseBitmap?.close()
+      baseBitmap = bmp
+      // 画面静止时服务端会按去重跳过重复帧，这里主动按末帧到达时的几何重绘一次，
+      // 把新底图（顶部余额/弹窗状态）画出来；只重绘 canvas 子区域帧——整屏帧不依赖底图，
+      // 避免帧源切换（覆盖层关闭→恢复 canvas）瞬间把旧整屏画面重画一遍。
+      const lg = lastFrameGeom
+      const needsBase = !!lg && (lg.x > 0.5 || lg.y > 0.5 || lg.w < lg.vw - 0.5 || lg.h < lg.vh - 0.5)
+      if (lastFrameBlob && needsBase) drawFrame(lastFrameBlob, lg)
+    }).catch(() => {})
+  }
+
   /** @param fullViewport 静态截图兜底图是整屏 PNG，忽略 frameGeom 直接铺满 */
-  function paint(bmp: ImageBitmap, fullViewport = false) {
+  function paint(bmp: ImageBitmap, fullViewport = false, geomOverride?: FrameGeom | null) {
     const el = canvas.value
     if (!el) { bmp.close(); return }
     hasFrame.value = true
@@ -93,8 +130,10 @@ export function useLiveStream(
     if (!ctx2d) ctx2d = el.getContext('2d')
     if (!ctx2d) { bmp.close(); return }
     ctx2d.imageSmoothingEnabled = true
-    ctx2d.imageSmoothingQuality = 'high'
-    const g = frameGeom.value
+    // 'medium' 与 'high' 在实时帧（2x 帧 ≈ 1:1 映射）下肉眼无差，但省下大量重采样时间，
+    // 多路设备墙同屏时降低单帧绘制耗时、减少显示延迟
+    ctx2d.imageSmoothingQuality = 'medium'
+    const g = geomOverride !== undefined ? geomOverride : frameGeom.value
     if (!fullViewport && g && g.vw > 0 && g.vh > 0 && g.w > 0 && g.h > 0) {
       // 视口尺寸 → backing 像素的缩放比（旋转/DPR 都已反映在 tw/th 与 g.vw/vh 里）
       const sx = tw / g.vw
@@ -105,9 +144,14 @@ export function useLiveStream(
       const dh = g.h * sy
       const subRect = dx > 0.5 || dy > 0.5 || dw < tw - 0.5 || dh < th - 0.5
       if (subRect) {
-        // 非整屏（canvas 只覆盖 iframe 区域）：清底，避免旧帧残留在区域外形成拖影
-        ctx2d.fillStyle = '#0b0d10'
-        ctx2d.fillRect(0, 0, tw, th)
+        // 非整屏（canvas 只覆盖 iframe 区域）：先铺整屏底图（主页面 DOM），再贴实时 canvas 帧；
+        // 底图还没到时先填深色底，底图解码完成后 applyBaseFrame 会触发重绘自动补上
+        if (baseBitmap) {
+          ctx2d.drawImage(baseBitmap, 0, 0, tw, th)
+        } else {
+          ctx2d.fillStyle = '#0b0d10'
+          ctx2d.fillRect(0, 0, tw, th)
+        }
       }
       ctx2d.drawImage(bmp, dx, dy, dw, dh)
     } else {
@@ -123,18 +167,34 @@ export function useLiveStream(
    */
   let paintSeq = 0
   let decoding = false
+  /** 解码期间到达的帧只保留最新一张（带到达时的几何快照），解码完紧接着解它（latest-wins） */
+  let pendingFrame: { blob: Blob; geom: FrameGeom | null } | null = null
 
-  function drawFrame(blob: Blob) {
-    // 背压：上一张还没解码完就丢掉当前帧。否则多路并发时解码任务堆积，
-    // 主线程被占满，表现为滑动/输入延迟。画面少刷新一帧比整体卡顿更可接受。
-    if (decoding) return
+  function drawFrame(blob: Blob, geomSnapshot?: FrameGeom | null) {
+    // 记住最近一帧原始数据与几何快照：底图刷新后按原几何重绘用
+    const geom = geomSnapshot === undefined ? frameGeom.value : geomSnapshot
+    lastFrameBlob = blob
+    lastFrameGeom = geom
+    // 背压：上一张还在解码时不再直接丢弃当前帧，而是只保留最新一张（latest-wins）。
+    // 旧实现直接 return 会把「滑动末尾 / 特效末尾」到达的帧整张丢掉，画面看起来比实际少一截；
+    // 保留最新则解码队列始终最多 1 个在解 + 1 个待解，不会堆积，也不丢失最新画面。
+    if (decoding) { pendingFrame = { blob, geom }; return }
+    decodeFrame(blob, geom)
+  }
+
+  function decodeFrame(blob: Blob, geom: FrameGeom | null) {
     decoding = true
     const seq = ++paintSeq
     createImageBitmap(blob).then((bmp) => {
-      // 解码完成后若已有更新的帧到达，丢弃本帧，避免旧帧覆盖新帧导致闪烁
+      // 解码完成后若已有更新的绘制（新帧/静态图）发生，丢弃本帧，避免旧帧覆盖新帧导致闪烁
       if (seq !== paintSeq) { bmp.close(); return }
-      paint(bmp)
-    }).catch(() => {}).finally(() => { decoding = false })
+      paint(bmp, false, geom)
+    }).catch(() => {}).finally(() => {
+      decoding = false
+      const next = pendingFrame
+      pendingFrame = null
+      if (next) decodeFrame(next.blob, next.geom)
+    })
   }
 
   /**
@@ -185,6 +245,10 @@ export function useLiveStream(
           if (msg.type === 'frame_geom' && msg.geom) {
             frameGeom.value = msg.geom as FrameGeom
           }
+          // 底图（整屏截图）：canvas 子区域帧绘制前先铺它，显示顶部导航/弹窗等主页面 DOM
+          if (msg.type === 'frame_base' && typeof msg.data === 'string') {
+            applyBaseFrame(msg.data)
+          }
           if (msg.type === 'takeover_result') settleTakeover(msg.requestId, msg.ok ? undefined : (msg.error || '操作失败'), msg.key, msg.text)
           if (msg.type === 'command_result') settleCommand(msg.requestId, msg.ok ? undefined : (msg.error || '命令执行失败'), msg.text)
         } catch { /* 忽略非 JSON 控制消息 */ }
@@ -208,6 +272,13 @@ export function useLiveStream(
     netLatency.value = null
     netLatencySource.value = 'none'
     frameGeom.value = null
+    // 断开时丢弃待解码帧与旧底图，避免重连后先画上一路的旧画面
+    pendingFrame = null
+    lastFrameBlob = null
+    lastFrameGeom = null
+    baseDecodeSeq++
+    baseBitmap?.close()
+    baseBitmap = null
     for (const requestId of [...pendingTakeovers.keys()]) settleTakeover(requestId, '连接已断开')
     for (const requestId of [...pendingCommands.keys()]) settleCommand(requestId, '连接已断开')
   }
